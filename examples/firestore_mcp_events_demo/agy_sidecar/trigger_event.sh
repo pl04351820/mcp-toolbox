@@ -29,6 +29,10 @@ if [[ "${MODE}" == "stream" ]]; then
   EVENT_TYPE="${3:-approval.granted}"
   NOTE="${4:-LGTM, deploy canary to us-central1}"
   ACTOR="${ACTOR:-demo-user}"
+  STATE_STATUS="APPROVED"
+  if [[ "${EVENT_TYPE}" == *pause* || "${EVENT_TYPE}" == *halt* ]]; then
+    STATE_STATUS="PAUSED"
+  fi
 
   curl -sS -X POST "${TOOLBOX_URL}/mcp" \
     -H "Content-Type: application/json" \
@@ -52,7 +56,7 @@ if [[ "${MODE}" == "stream" ]]; then
           \"actor\": \"${ACTOR}\",
           \"payload\": {\"note\": \"${NOTE}\"},
           \"state_doc_id\": \"${STREAM_ID}\",
-          \"state_patch\": {\"status\": \"APPROVED\", \"approved_by\": \"${ACTOR}\"}
+          \"state_patch\": {\"status\": \"${STATE_STATUS}\", \"approved_by\": \"${ACTOR}\"}
         }
       }
     }" | pretty_print

@@ -1,0 +1,14 @@
+{
+  "description": "Watch Firestore MCP Events (SEP-3415) over events/stream SSE and wake Jetski via agentapi",
+  "command": "/usr/bin/python3",
+  "args": ["watcher.py"],
+  "env": {
+    "TOOLBOX_URL": "http://127.0.0.1:5055",
+    "EVENT_NAME": "agent_task_events",
+    "STREAM_ID": "task-42",
+    "TARGET_CONV_ID": "",
+    "JETSKI_MODEL": "flash",
+    "PROMPT_PREFIX": "A Firestore MCP Event arrived. Acknowledge the event details concisely in 2-3 bullet points and state the immediate next action:"
+  },
+  "restart_policy": "always"
+}

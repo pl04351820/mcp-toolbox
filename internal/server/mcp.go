@@ -33,12 +33,14 @@ import (
 	"github.com/go-chi/render"
 	"github.com/google/uuid"
 	"github.com/googleapis/mcp-toolbox/internal/auth"
+	"github.com/googleapis/mcp-toolbox/internal/events"
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp"
 	"github.com/googleapis/mcp-toolbox/internal/server/mcp/jsonrpc"
 	mcputil "github.com/googleapis/mcp-toolbox/internal/server/mcp/util"
 	v20241105 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20241105"
 	v20250326 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20250326"
+	v20260728 "github.com/googleapis/mcp-toolbox/internal/server/mcp/v20260728"
 	"github.com/googleapis/mcp-toolbox/internal/util"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -123,10 +125,13 @@ func (m *sseManager) cleanupRoutine(ctx context.Context) {
 }
 
 type stdioSession struct {
-	protocol string
-	server   *Server
-	reader   *bufio.Reader
-	writer   io.Writer
+	protocol      string
+	server        *Server
+	reader        *bufio.Reader
+	writer        io.Writer
+	writeMu       sync.Mutex
+	streamsMu     sync.Mutex
+	activeStreams map[string]context.CancelFunc
 }
 
 // traceContextCarrier implements propagation.TextMapCarrier for extracting trace context from _meta
@@ -194,11 +199,21 @@ func extractMeta(ctx context.Context, body []byte) (string, context.Context) {
 
 func NewStdioSession(s *Server, stdin io.Reader, stdout io.Writer) *stdioSession {
 	stdioSession := &stdioSession{
-		server: s,
-		reader: bufio.NewReader(stdin),
-		writer: stdout,
+		server:        s,
+		reader:        bufio.NewReader(stdin),
+		writer:        stdout,
+		activeStreams: make(map[string]context.CancelFunc),
 	}
 	return stdioSession
+}
+
+func (s *stdioSession) cancelAllStreams() {
+	s.streamsMu.Lock()
+	defer s.streamsMu.Unlock()
+	for id, cancel := range s.activeStreams {
+		cancel()
+		delete(s.activeStreams, id)
+	}
 }
 
 func (s *stdioSession) Start(ctx context.Context) error {
@@ -222,6 +237,7 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 
 	var err error
 	defer func() {
+		s.cancelAllStreams()
 		// Build full attributes including mcp.protocol.version if negotiated
 		fullAttrs := sessionAttrs
 		if s.protocol != "" {
@@ -275,12 +291,16 @@ func (s *stdioSession) readInputStream(ctx context.Context) error {
 
 			var v string
 			var res any
-			v, res, err = processMcpMessage(msgCtx, []byte(line), s.server, protocol, "", nil, "")
-			if err != nil {
-				// errors during the processing of message will generate a valid MCP Error response.
-				// server can continue to run.
-				s.server.logger.ErrorContext(msgCtx, err.Error())
-				span.SetStatus(codes.Error, err.Error())
+			if handled, streamRes := s.maybeHandleStdioEvents(ctx, msgCtx, []byte(line), protocol); handled {
+				res = streamRes
+			} else {
+				v, res, err = processMcpMessage(msgCtx, []byte(line), s.server, protocol, "", nil, "")
+				if err != nil {
+					// errors during the processing of message will generate a valid MCP Error response.
+					// server can continue to run.
+					s.server.logger.ErrorContext(msgCtx, err.Error())
+					span.SetStatus(codes.Error, err.Error())
+				}
 			}
 
 			if v != "" {
@@ -349,8 +369,122 @@ func (s *stdioSession) write(_ context.Context, response any) error {
 		return fmt.Errorf("failed to marshal response to JSON: %w", err)
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err = fmt.Fprintf(s.writer, "%s\n", res)
 	return err
+}
+
+func formatOccurrenceNotification(occ events.Occurrence, channelMode bool) map[string]any {
+	if channelMode {
+		payloadJSON, _ := json.Marshal(occ.Data)
+		return map[string]any{
+			"jsonrpc": jsonrpc.JSONRPC_VERSION,
+			"method":  v20260728.NOTIFICATION_CLAUDE_CHANNEL,
+			"params": map[string]any{
+				"content": fmt.Sprintf("[%s] event %s: %s", occ.Name, occ.EventID, string(payloadJSON)),
+				"meta": map[string]any{
+					"event_name": occ.Name,
+					"event_id":   occ.EventID,
+					"cursor":     occ.Cursor,
+					"timestamp":  occ.Timestamp,
+				},
+			},
+		}
+	}
+	return map[string]any{
+		"jsonrpc": jsonrpc.JSONRPC_VERSION,
+		"method":  v20260728.NOTIFICATION_EVENTS_OCCURRENCE,
+		"params":  occ,
+	}
+}
+
+var errStreamLimitReached = errors.New("stream maxEvents limit reached")
+
+func (s *stdioSession) maybeHandleStdioEvents(sessionCtx, msgCtx context.Context, body []byte, protocol string) (bool, any) {
+	var base jsonrpc.BaseMessage
+	if err := json.Unmarshal(body, &base); err != nil {
+		return false, nil
+	}
+	if base.Method == v20260728.EVENTS_UNSUBSCRIBE {
+		var unsubReq v20260728.UnsubscribeEventsRequest
+		if err := json.Unmarshal(body, &unsubReq); err == nil && unsubReq.Params.SubscriptionID != "" {
+			s.streamsMu.Lock()
+			cancel, exists := s.activeStreams[unsubReq.Params.SubscriptionID]
+			if exists {
+				delete(s.activeStreams, unsubReq.Params.SubscriptionID)
+			}
+			s.streamsMu.Unlock()
+			if exists {
+				cancel()
+				return true, jsonrpc.JSONRPCResponse{
+					Jsonrpc: jsonrpc.JSONRPC_VERSION,
+					Id:      base.Id,
+					Result: map[string]any{
+						"resultType":   "complete",
+						"unsubscribed": true,
+					},
+				}
+			}
+		}
+		return false, nil
+	}
+	if base.Method != v20260728.EVENTS_STREAM {
+		return false, nil
+	}
+	if protocol != "" && protocol != mcputil.VERSION_20260728 {
+		return false, nil
+	}
+
+	valCtx := util.WithLogger(msgCtx, s.server.logger)
+	valCtx = util.WithToolboxVersionKey(valCtx, s.server.version)
+	validated, errResp, err := v20260728.ValidateStreamRequest(valCtx, base.Id, s.server.PrimitiveMgr, body, nil)
+	if err != nil {
+		return true, errResp
+	}
+
+	streamID := "stream_" + strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
+	streamCtx, cancel := context.WithCancel(sessionCtx)
+	s.streamsMu.Lock()
+	s.activeStreams[streamID] = cancel
+	s.streamsMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			s.streamsMu.Lock()
+			delete(s.activeStreams, streamID)
+			s.streamsMu.Unlock()
+		}()
+		count := 0
+		streamErr := validated.Event.Stream(streamCtx, validated.Arguments, validated.Cursor, func(occ events.Occurrence) error {
+			notif := formatOccurrenceNotification(occ, validated.ChannelMode)
+			if err := s.write(streamCtx, notif); err != nil {
+				return err
+			}
+			count++
+			if validated.MaxEvents > 0 && count >= validated.MaxEvents {
+				return errStreamLimitReached
+			}
+			return nil
+		})
+		if streamErr != nil && !errors.Is(streamErr, errStreamLimitReached) && streamCtx.Err() == nil {
+			s.server.logger.WarnContext(sessionCtx, fmt.Sprintf("stdio event stream %s stopped: %v", streamID, streamErr))
+		}
+	}()
+
+	return true, jsonrpc.JSONRPCResponse{
+		Jsonrpc: jsonrpc.JSONRPC_VERSION,
+		Id:      base.Id,
+		Result: map[string]any{
+			"resultType":  "complete",
+			"streamId":    streamID,
+			"event":       validated.Event.Name(),
+			"status":      "streaming",
+			"channelMode": validated.ChannelMode,
+			"_meta":       validated.ResultMeta,
+		},
+	}
 }
 
 // mcpRouter creates a router that represents the routes under /mcp
@@ -592,6 +726,11 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	networkProtocolVersion := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
 
+	// Handle SEP-3415 events/stream over Streamable HTTP SSE transport.
+	if handleHTTPStreamEvents(ctx, s, w, r, body, protocolVersion) {
+		return
+	}
+
 	v, res, err := processMcpMessage(ctx, body, s, protocolVersion, groupName, r.Header, networkProtocolVersion)
 	if err != nil {
 		s.logger.DebugContext(ctx, fmt.Errorf("error processing message: %w", err).Error())
@@ -662,6 +801,87 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 	// send HTTP response
 	render.JSON(w, r, res)
+}
+
+// handleHTTPStreamEvents intercepts SEP-3415 events/stream requests over Streamable HTTP
+// and upgrades the response to text/event-stream pushing JSON-RPC notifications in real time.
+func handleHTTPStreamEvents(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte, protocolVersion string) bool {
+	var base jsonrpc.BaseMessage
+	if err := json.Unmarshal(body, &base); err != nil || base.Method != v20260728.EVENTS_STREAM {
+		return false
+	}
+	if protocolVersion != "" && protocolVersion != mcputil.VERSION_20260728 {
+		return false
+	}
+
+	ctx = util.WithInstrumentation(ctx, s.instrumentation)
+	ctx = util.WithToolboxVersionKey(ctx, s.version)
+	ctx = util.WithEnableDraftSpecs(ctx, s.enableDraftSpecs)
+	ctx = util.WithDisableExtensionCheck(ctx, s.disableExtensionCheck)
+	ctx = util.WithRequestHeader(ctx, r.Header)
+
+	validated, errResp, err := v20260728.ValidateStreamRequest(ctx, base.Id, s.PrimitiveMgr, body, r.Header)
+	if err != nil {
+		if rpcErr, ok := errResp.(jsonrpc.JSONRPCError); ok {
+			if rpcErr.Error.Code == jsonrpc.HEADER_MISMATCH || strings.Contains(rpcErr.Error.Message, "_meta error") {
+				render.Status(r, http.StatusBadRequest)
+			}
+		}
+		render.JSON(w, r, errResp)
+		return true
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		render.Status(r, http.StatusInternalServerError)
+		render.JSON(w, r, jsonrpc.NewError(base.Id, jsonrpc.INTERNAL_ERROR, "streaming unsupported by HTTP response writer", nil))
+		return true
+	}
+
+	cursor := validated.Cursor
+	if cursor == "" {
+		cursor = r.Header.Get("Last-Event-ID")
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	// Flush an initial SSE comment so clients immediately know Watch is active.
+	_, _ = fmt.Fprintf(w, ": events-stream-open event=%s\n\n", validated.Event.Name())
+	flusher.Flush()
+
+	count := 0
+	streamErr := validated.Event.Stream(ctx, validated.Arguments, cursor, func(occ events.Occurrence) error {
+		notif := formatOccurrenceNotification(occ, validated.ChannelMode)
+		data, err := json.Marshal(notif)
+		if err != nil {
+			return err
+		}
+		if occ.Cursor != "" {
+			if _, err := fmt.Fprintf(w, "id: %s\n", occ.Cursor); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", data); err != nil {
+			return err
+		}
+		flusher.Flush()
+		count++
+		if validated.MaxEvents > 0 && count >= validated.MaxEvents {
+			return errStreamLimitReached
+		}
+		return nil
+	})
+	if streamErr != nil && !errors.Is(streamErr, errStreamLimitReached) && ctx.Err() == nil {
+		s.logger.WarnContext(ctx, fmt.Sprintf("http events/stream error for %s: %v", validated.Event.Name(), streamErr))
+		errData, _ := json.Marshal(jsonrpc.NewError(base.Id, jsonrpc.INTERNAL_ERROR, streamErr.Error(), nil))
+		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errData)
+		flusher.Flush()
+	}
+	return true
 }
 
 // processMcpMessage process the messages received from clients

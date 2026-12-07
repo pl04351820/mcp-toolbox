@@ -40,6 +40,14 @@ const (
 	GROUPS_GET               = "groups/get"
 	SKILLS_LIST              = "skills/list"
 	SKILLS_GET               = "skills/get"
+	EVENTS_LIST              = "events/list"
+	EVENTS_POLL              = "events/poll"
+	EVENTS_STREAM            = "events/stream"
+	EVENTS_SUBSCRIBE         = "events/subscribe"
+	EVENTS_UNSUBSCRIBE       = "events/unsubscribe"
+
+	NOTIFICATION_EVENTS_OCCURRENCE = "notifications/events/occurrence"
+	NOTIFICATION_CLAUDE_CHANNEL    = "notifications/claude/channel"
 )
 
 /* Request Params */
@@ -886,4 +894,120 @@ type SkillResourceRef struct {
 	URI    string `json:"uri"`
 	Digest string `json:"digest"` // "sha256:" followed by 64 lowercase hex characters
 	Size   int64  `json:"size"`
+}
+
+/* Events (SEP-3415) */
+
+// EventDescriptor describes a declared event source returned by events/list.
+type EventDescriptor struct {
+	Name           string         `json:"name"`
+	Description    string         `json:"description,omitempty"`
+	InputSchema    map[string]any `json:"inputSchema,omitempty"`
+	DeliveryModes  []string       `json:"deliveryModes,omitempty"`
+	SupportsReplay bool           `json:"supportsReplay"`
+	Annotations    map[string]any `json:"annotations,omitempty"`
+}
+
+// EventOccurrence is a single event occurrence per SEP-3415.
+type EventOccurrence struct {
+	EventID   string         `json:"eventId"`
+	Name      string         `json:"name"`
+	Timestamp string         `json:"timestamp"`
+	Data      map[string]any `json:"data"`
+	Cursor    string         `json:"cursor,omitempty"`
+}
+
+// ListEventsRequest is sent by clients to discover available event sources.
+type ListEventsRequest struct {
+	jsonrpc.Request
+	Params RequestParams `json:"params,omitempty"`
+}
+
+// ListEventsResult is the server response to events/list.
+type ListEventsResult struct {
+	Result
+	CacheableResult
+	Events []EventDescriptor `json:"events"`
+}
+
+// PollEventsRequest is sent by clients to catch up or poll occurrences after a cursor.
+type PollEventsRequest struct {
+	jsonrpc.Request
+	Params PollEventsRequestParams `json:"params"`
+}
+
+// PollEventsRequestParams contains parameters for events/poll.
+type PollEventsRequestParams struct {
+	RequestParams
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments,omitempty"`
+	Cursor    string         `json:"cursor,omitempty"`
+	Limit     int            `json:"limit,omitempty"`
+}
+
+// PollEventsResult is the server response to events/poll.
+type PollEventsResult struct {
+	Result
+	Events     []EventOccurrence `json:"events"`
+	NextCursor string            `json:"nextCursor,omitempty"`
+	Truncated  bool              `json:"truncated"`
+}
+
+// StreamEventsRequest is sent by clients to open a live push stream via SSE or stdio.
+type StreamEventsRequest struct {
+	jsonrpc.Request
+	Params StreamEventsRequestParams `json:"params"`
+}
+
+// StreamEventsRequestParams contains parameters for events/stream.
+type StreamEventsRequestParams struct {
+	RequestParams
+	Name        string         `json:"name"`
+	Arguments   map[string]any `json:"arguments,omitempty"`
+	Cursor      string         `json:"cursor,omitempty"`
+	MaxEvents   int            `json:"maxEvents,omitempty"`
+	ChannelMode bool           `json:"channelMode,omitempty"`
+}
+
+// SubscribeEventsRequest registers a durable webhook subscription per SEP-3415.
+type SubscribeEventsRequest struct {
+	jsonrpc.Request
+	Params SubscribeEventsRequestParams `json:"params"`
+}
+
+// SubscribeEventsRequestParams contains parameters for events/subscribe.
+type SubscribeEventsRequestParams struct {
+	RequestParams
+	Name          string         `json:"name"`
+	Arguments     map[string]any `json:"arguments,omitempty"`
+	WebhookURL    string         `json:"webhookUrl"`
+	SigningSecret string         `json:"signingSecret"`
+	TTLMs         int64          `json:"ttlMs,omitempty"`
+	Cursor        string         `json:"cursor,omitempty"`
+}
+
+// SubscribeEventsResult is the server response to events/subscribe.
+type SubscribeEventsResult struct {
+	Result
+	SubscriptionID string `json:"subscriptionId"`
+	RefreshBefore  string `json:"refreshBefore"`
+	Cursor         string `json:"cursor,omitempty"`
+}
+
+// UnsubscribeEventsRequest cancels an active webhook or stdio event subscription.
+type UnsubscribeEventsRequest struct {
+	jsonrpc.Request
+	Params UnsubscribeEventsRequestParams `json:"params"`
+}
+
+// UnsubscribeEventsRequestParams contains parameters for events/unsubscribe.
+type UnsubscribeEventsRequestParams struct {
+	RequestParams
+	SubscriptionID string `json:"subscriptionId"`
+}
+
+// UnsubscribeEventsResult is the server response to events/unsubscribe.
+type UnsubscribeEventsResult struct {
+	Result
+	Unsubscribed bool `json:"unsubscribed"`
 }

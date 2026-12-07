@@ -15,6 +15,9 @@
 package internal
 
 import (
+	// Import event packages for side effect of registration
+	_ "github.com/googleapis/mcp-toolbox/internal/events/firestore"
+
 	// Import prompt packages for side effect of registration
 	_ "github.com/googleapis/mcp-toolbox/internal/prompts/custom"
 
@@ -247,6 +250,7 @@ import (
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestore/firestorelistcollections"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestore/firestorequery"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestore/firestorequerycollection"
+	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestore/firestorestreamappend"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestore/firestoreupdatedocument"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestore/firestorevalidaterules"
 	_ "github.com/googleapis/mcp-toolbox/internal/tools/firestoremongodb/firestoremongodbexecutemql"

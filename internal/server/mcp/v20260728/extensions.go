@@ -33,11 +33,15 @@ const ToolboxExtensionURI = "com.google.cloud/toolbox.v1"
 // SkillsExtensionURI is the extension URI for Agent Skills support, per SEP-2640.
 const SkillsExtensionURI = "io.modelcontextprotocol/skills"
 
+// EventsExtensionURI is the extension URI for MCP Events support, per SEP-3415.
+const EventsExtensionURI = "io.modelcontextprotocol/events"
+
 // SupportedExtensions lists all MCP extension URIs supported by Toolbox by default.
 var SupportedExtensions = map[string]any{
 	ToolboxExtensionURI: map[string]any{},
 	UIExtensionURI:      map[string]any{},
 	SkillsExtensionURI:  map[string]any{},
+	EventsExtensionURI:  map[string]any{},
 }
 
 // ServerExtensions is the map of extension URIs enabled on this server.

@@ -1065,6 +1065,7 @@ func TestMcpEndpoint(t *testing.T) {
 									"com.google.cloud/toolbox.v1":    map[string]any{},
 									"io.modelcontextprotocol/ui":     map[string]any{},
 									"io.modelcontextprotocol/skills": map[string]any{},
+									"io.modelcontextprotocol/events": map[string]any{},
 								},
 								"tools":     map[string]any{"listChanged": false},
 								"prompts":   map[string]any{"listChanged": false},

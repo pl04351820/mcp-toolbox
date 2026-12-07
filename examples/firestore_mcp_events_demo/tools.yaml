@@ -1,0 +1,61 @@
+# Declarative MCP Toolbox configuration for Firestore MCP Events (SEP-3415)
+#
+# Run against local Firestore Emulator:
+#   FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 \
+#   FIRESTORE_PROJECT=demo-mcp-events \
+#   FIRESTORE_DATABASE="(default)" \
+#   toolbox --config examples/firestore_mcp_events_demo/tools.yaml --port 5055
+#
+# Run against real Cloud Firestore (requires gcloud auth application-default login):
+#   FIRESTORE_PROJECT=my-project \
+#   FIRESTORE_DATABASE=my-database \
+#   toolbox --config examples/firestore_mcp_events_demo/tools.yaml --port 5055
+
+sources:
+  my-firestore:
+    kind: firestore
+    project: ${FIRESTORE_PROJECT:demo-mcp-events}
+    database: ${FIRESTORE_DATABASE:(default)}
+
+tools:
+  append_task_event:
+    kind: firestore-stream-append
+    source: my-firestore
+    description: Atomically appends an immutable event to a Firestore durable stream, updates the doorbell head, and optionally patches the task state document in the same Firestore transaction.
+    streamCollection: agent_streams
+    doorbellCollection: agent_streams
+    stateCollection: tasks
+
+  get_documents:
+    kind: firestore-get-documents
+    source: my-firestore
+    description: Reads one or more Firestore documents by relative path.
+
+  add_document:
+    kind: firestore-add-documents
+    source: my-firestore
+    description: Adds a new document to a Firestore collection.
+
+  update_document:
+    kind: firestore-update-document
+    source: my-firestore
+    description: Updates fields on an existing Firestore document.
+
+events:
+  agent_task_events:
+    kind: firestore-stream-event
+    source: my-firestore
+    description: Ordered, replayable agent task events backed by a Firestore durable stream and Watch doorbell.
+    streamCollection: agent_streams
+    doorbellCollection: agent_streams
+    retentionHours: 168
+    parameters:
+      - name: stream_id
+        type: string
+        description: Task or workflow stream ID (e.g., task-demo-42).
+
+  order_updates:
+    kind: firestore-document-event
+    source: my-firestore
+    description: Live Firestore Watch stream over the orders collection (added, modified, removed).
+    collectionPath: orders

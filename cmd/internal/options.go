@@ -324,6 +324,7 @@ func (opts *ToolboxOptions) LoadConfig(ctx context.Context, parser *ConfigParser
 	opts.Cfg.ResourceConfigs = finalConfig.Resources
 	opts.Cfg.ResourceTemplateConfigs = finalConfig.ResourceTemplates
 	opts.Cfg.GroupConfigs = finalConfig.Groups
+	opts.Cfg.EventConfigs = finalConfig.Events
 
 	return isCustomConfigured, nil
 }

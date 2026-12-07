@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -80,11 +81,15 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
 		return nil, err
 	}
 
-	// Initialize Firebase Rules client
-	rulesClient, err := initFirebaseRulesConnection(ctx, r.Project)
-	if err != nil {
-		client.Close()
-		return nil, fmt.Errorf("failed to initialize Firebase Rules client: %w", err)
+	// Initialize Firebase Rules client (skip when running against local Firestore emulator,
+	// which does not require Google Cloud credentials or Firebase Rules API access).
+	var rulesClient *firebaserules.Service
+	if os.Getenv("FIRESTORE_EMULATOR_HOST") == "" {
+		rulesClient, err = initFirebaseRulesConnection(ctx, r.Project)
+		if err != nil {
+			client.Close()
+			return nil, fmt.Errorf("failed to initialize Firebase Rules client: %w", err)
+		}
 	}
 
 	s := &Source{
@@ -459,6 +464,9 @@ func (s *Source) ListCollections(ctx context.Context, parentPath string) ([]any,
 }
 
 func (s *Source) GetRules(ctx context.Context) (any, error) {
+	if s.FirebaseRulesClient() == nil {
+		return nil, fmt.Errorf("Firebase Rules client is unavailable when FIRESTORE_EMULATOR_HOST is set")
+	}
 	// Get the latest release for Firestore
 	releaseName := fmt.Sprintf("projects/%s/releases/cloud.firestore/%s", s.GetProjectId(), s.GetDatabaseId())
 	release, err := s.FirebaseRulesClient().Projects.Releases.Get(releaseName).Context(ctx).Do()
@@ -508,6 +516,9 @@ type ValidationResult struct {
 }
 
 func (s *Source) ValidateRules(ctx context.Context, sourceParam string) (any, error) {
+	if s.FirebaseRulesClient() == nil {
+		return nil, fmt.Errorf("Firebase Rules client is unavailable when FIRESTORE_EMULATOR_HOST is set")
+	}
 	// Create test request
 	testRequest := &firebaserules.TestRulesetRequest{
 		Source: &firebaserules.Source{

@@ -30,6 +30,7 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/auth/google"
 	"github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
 	"github.com/googleapis/mcp-toolbox/internal/embeddingmodels/gemini"
+	"github.com/googleapis/mcp-toolbox/internal/events"
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/prompts"
 	"github.com/googleapis/mcp-toolbox/internal/resources"
@@ -66,6 +67,8 @@ type ServerConfig struct {
 	// GroupConfigs defines groups of tools and prompts declared via `kind: group`
 	// (legacy `kind: toolset` configs are folded into groups at unmarshal).
 	GroupConfigs GroupConfigs
+	// EventConfigs defines declarative SEP-3415 event sources.
+	EventConfigs EventConfigs
 	// IgnoreUnknownTools logs warnings and skips unknown/unsupported tool types instead of failing to start.
 	IgnoreUnknownTools bool
 	// LoggingFormat defines whether structured loggings are used.
@@ -194,6 +197,7 @@ type PromptConfigs map[string]prompts.PromptConfig
 type ResourceConfigs map[string]resources.ResourceConfig
 type ResourceTemplateConfigs map[string]resources.ResourceTemplateConfig
 type GroupConfigs map[string]group.GroupConfig
+type EventConfigs map[string]events.EventConfig
 
 func UnmarshalPrimitiveConfig(ctx context.Context, raw []byte) (SourceConfigs, AuthServiceConfigs, EmbeddingModelConfigs, ToolConfigs, PromptConfigs, ResourceConfigs, ResourceTemplateConfigs, GroupConfigs, error) {
 	// prepare configs map
@@ -414,6 +418,9 @@ func UnmarshalPrimitiveConfig(ctx context.Context, raw []byte) (SourceConfigs, A
 				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("group %q declared more than once", name)
 			}
 			groupConfigs[name] = c
+		case "event":
+			// Handled by UnmarshalEventConfigs to keep UnmarshalPrimitiveConfig's signature backwards-compatible.
+			continue
 		default:
 			if len(file.Docs) > 1 {
 				return nil, nil, nil, nil, nil, nil, nil, nil, fmt.Errorf("%s invalid kind %q", formatDocLocation(docIndex, keyToken(doc.Body, "kind"), doc.Body), kind)
@@ -759,4 +766,66 @@ func UnmarshalYAMLResourceTemplateConfig(ctx context.Context, name string, r map
 		return nil, err
 	}
 	return resCfg, nil
+}
+
+// UnmarshalEventConfigs extracts all `kind: event` documents from flat YAML bytes.
+func UnmarshalEventConfigs(ctx context.Context, raw []byte) (EventConfigs, error) {
+	var eventConfigs EventConfigs
+
+	file, err := parser.ParseBytes(raw, 0)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse YAML: %s", yaml.FormatError(err, false, false))
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(raw))
+	for index, doc := range file.Docs {
+		if doc == nil || doc.Body == nil {
+			continue
+		}
+		docIndex := index + 1
+		var resource map[string]any
+		if err := decoder.DecodeFromNodeContext(ctx, doc.Body, &resource); err != nil {
+			continue
+		}
+		kind, _ := resource["kind"].(string)
+		if kind != "event" {
+			continue
+		}
+		name, ok := resource["name"].(string)
+		if !ok || name == "" {
+			return nil, fmt.Errorf("document %d: event missing 'name' field or it is not a string", docIndex)
+		}
+		delete(resource, "kind")
+		c, err := UnmarshalYAMLEventConfig(ctx, name, resource)
+		if err != nil {
+			if len(file.Docs) > 1 {
+				return nil, fmt.Errorf("document %d: error unmarshaling event %q: %w", docIndex, name, err)
+			}
+			return nil, fmt.Errorf("error unmarshaling event %q: %w", name, err)
+		}
+		if eventConfigs == nil {
+			eventConfigs = make(EventConfigs)
+		}
+		if _, exists := eventConfigs[name]; exists {
+			return nil, fmt.Errorf("event %q declared more than once", name)
+		}
+		eventConfigs[name] = c
+	}
+	return eventConfigs, nil
+}
+
+// UnmarshalYAMLEventConfig decodes a single event configuration map.
+func UnmarshalYAMLEventConfig(ctx context.Context, name string, r map[string]any) (events.EventConfig, error) {
+	if err := NameValidation(name); err != nil {
+		return nil, err
+	}
+	eventType, ok := r["type"].(string)
+	if !ok {
+		return nil, fmt.Errorf("missing 'type' field or it is not a string")
+	}
+	dec, err := util.NewStrictDecoder(r)
+	if err != nil {
+		return nil, fmt.Errorf("error creating decoder: %w", err)
+	}
+	return events.DecodeConfig(ctx, eventType, name, dec)
 }

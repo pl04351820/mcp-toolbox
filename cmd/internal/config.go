@@ -44,6 +44,7 @@ type Config struct {
 	Resources         server.ResourceConfigs         `yaml:"resources"`
 	ResourceTemplates server.ResourceTemplateConfigs `yaml:"resourceTemplates"`
 	Groups            server.GroupConfigs            `yaml:"groups"`
+	Events            server.EventConfigs            `yaml:"events"`
 }
 
 type ConfigParser struct {
@@ -196,6 +197,10 @@ func (p *ConfigParser) ParseConfig(ctx context.Context, raw []byte) (Config, err
 	if err != nil {
 		return config, err
 	}
+	config.Events, err = server.UnmarshalEventConfigs(ctx, raw)
+	if err != nil {
+		return config, err
+	}
 	return config, nil
 }
 
@@ -223,7 +228,7 @@ func ConvertConfig(ctx context.Context, raw []byte) ([]byte, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(raw), yaml.UseOrderedMap())
 	encoder := yaml.NewEncoder(&buf, yaml.UseLiteralStyleIfMultiline(true))
 
-	nestedFormatKey := []string{"sources", "authServices", "embeddingModels", "tools", "toolsets", "prompts", "resources", "resourceTemplates", "groups"}
+	nestedFormatKey := []string{"sources", "authServices", "embeddingModels", "tools", "toolsets", "prompts", "resources", "resourceTemplates", "groups", "events"}
 	docIndex := 0
 	for {
 		if err := decoder.Decode(&input); err != nil {
@@ -269,6 +274,8 @@ func ConvertConfig(ctx context.Context, raw []byte) ([]byte, error) {
 					key = "resourceTemplate"
 				case "groups":
 					key = "group"
+				case "events":
+					key = "event"
 				}
 				transformed, err := transformDocs(key, slice)
 				if err != nil {
@@ -512,6 +519,18 @@ func mergeConfigs(files ...Config) (Config, error) {
 				conflicts = append(conflicts, fmt.Sprintf("group '%s' (file #%d)", name, fileIndex+1))
 			} else {
 				merged.Groups[name] = grp
+			}
+		}
+
+		// Check for conflicts and merge events
+		for name, evt := range file.Events {
+			if merged.Events == nil {
+				merged.Events = make(server.EventConfigs)
+			}
+			if _, exists := merged.Events[name]; exists {
+				conflicts = append(conflicts, fmt.Sprintf("event '%s' (file #%d)", name, fileIndex+1))
+			} else {
+				merged.Events[name] = evt
 			}
 		}
 	}

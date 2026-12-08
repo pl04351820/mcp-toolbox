@@ -16,6 +16,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -24,13 +25,22 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
 )
 
-// Delivery modes supported by the SEP-3415 MCP Events extension.
+// Delivery modes supported by Phase 1 of the SEP-3415 MCP Events extension.
+// Webhook delivery (events/subscribe) is intentionally deferred to future work.
 const (
 	DeliveryModeStream  = "stream"
 	DeliveryModePoll    = "poll"
-	DeliveryModeWebhook = "webhook"
 	DeliveryModeChannel = "channel"
 )
+
+// ErrInvalidArgs marks caller argument validation failures so RPC handlers can
+// map them to JSON-RPC INVALID_PARAMS (-32602) instead of INTERNAL_ERROR (-32603).
+var ErrInvalidArgs = errors.New("invalid event arguments")
+
+// InvalidArgsError wraps a validation error with ErrInvalidArgs.
+func InvalidArgsError(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidArgs, fmt.Sprintf(format, args...))
+}
 
 // Occurrence represents a single event occurrence per SEP-3415.
 type Occurrence struct {
@@ -99,13 +109,15 @@ type EventConfig interface {
 	Initialize(ctx context.Context, s sources.Source) (Event, error)
 }
 
-// Event defines a runtime event source supporting SEP-3415 stream, poll, and webhook delivery.
+// Event defines a runtime event source supporting SEP-3415 push (events/stream)
+// and cursor replay (events/poll).
 type Event interface {
 	Name() string
 	EventType() string
 	SourceName() string
 	Manifest() Manifest
 	Parameters() parameters.Parameters
+	ValidateArgs(args map[string]any) (map[string]any, error)
 	Poll(ctx context.Context, args map[string]any, cursor string, limit int) (PollResult, error)
 	Stream(ctx context.Context, args map[string]any, cursor string, emit func(Occurrence) error) error
 }
@@ -119,6 +131,9 @@ func BuildInputSchema(params parameters.Parameters) map[string]any {
 			continue
 		}
 		manifest, _ := p.McpManifest()
+		if manifest.Default == nil && p.GetDefault() != nil {
+			manifest.Default = p.GetDefault()
+		}
 		properties[p.GetName()] = manifest
 		if parameters.CheckParamRequired(p.GetRequired(), p.GetDefault()) {
 			required = append(required, p.GetName())

@@ -34,12 +34,13 @@ import (
 const (
 	resourceType = "firestore-stream-append"
 
-	streamIDKey   = "stream_id"
-	eventTypeKey  = "event_type"
-	actorKey      = "actor"
-	payloadKey    = "payload"
-	stateDocIDKey = "state_doc_id"
-	statePatchKey = "state_patch"
+	streamIDKey       = "stream_id"
+	eventTypeKey      = "event_type"
+	actorKey          = "actor"
+	payloadKey        = "payload"
+	stateDocIDKey     = "state_doc_id"
+	statePatchKey     = "state_patch"
+	idempotencyKeyKey = "idempotency_key"
 )
 
 func init() {
@@ -61,6 +62,11 @@ type compatibleSource interface {
 }
 
 // Config configures the firestore-stream-append tool.
+//
+// Phase 1 note: each append runs a read-modify-write transaction on the stream's
+// single doorbell document to allocate a gap-free monotonic sequence number. This
+// fits low-rate wakeup and step-transition events; concurrent writers to the same
+// stream contend on that document until Phase 2 moves onto native Durable Streams.
 type Config struct {
 	tools.ConfigBase   `yaml:",inline"`
 	Type               string `yaml:"type" validate:"required"`
@@ -95,6 +101,7 @@ func (cfg Config) Initialize(context.Context) (tools.Tool, error) {
 		parameters.NewMapParameter(payloadKey, "Event payload JSON object.", "", parameters.WithMapRequired(false)),
 		parameters.NewStringParameter(stateDocIDKey, "Optional document ID in stateCollection to update atomically in the same Firestore transaction.", parameters.WithStringRequired(false)),
 		parameters.NewMapParameter(statePatchKey, "Optional fields to merge into stateCollection/{state_doc_id} atomically with the stream append.", "", parameters.WithMapRequired(false)),
+		parameters.NewStringParameter(idempotencyKeyKey, "Optional client-supplied idempotency key so retries after timeouts return the original event instead of appending a duplicate.", parameters.WithStringRequired(false)),
 	}
 
 	return Tool{
@@ -131,6 +138,25 @@ func validateSegment(seg string) error {
 	return nil
 }
 
+// FormatEventID produces a fixed-width, lexicographically sortable event ID for
+// sequence numbers up to 10^16 - 1.
+func FormatEventID(seq int64) string {
+	return fmt.Sprintf("evt_%016d", seq)
+}
+
+func int64Field(data map[string]any, key string) int64 {
+	switch v := data[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
 func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.ParamValues, _ tools.AccessToken) (any, util.ToolboxError) {
 	src, ok := s.(compatibleSource)
 	if !ok {
@@ -162,23 +188,65 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 	}
 	statePatch, _ := mapParams[statePatchKey].(map[string]any)
 
+	idempotencyKey, _ := mapParams[idempotencyKeyKey].(string)
+	if idempotencyKey != "" {
+		if err := validateSegment(idempotencyKey); err != nil {
+			return nil, util.NewAgentError(fmt.Sprintf("invalid %q parameter: %v", idempotencyKeyKey, err), err)
+		}
+	}
+
 	doorbellColl := t.Cfg.DoorbellCollection
 	if doorbellColl == "" {
 		doorbellColl = t.Cfg.StreamCollection
 	}
 
 	client := src.FirestoreClient()
+	streamDoc := client.Collection(t.Cfg.StreamCollection).Doc(streamID)
 	doorbellRef := client.Collection(doorbellColl).Doc(streamID)
-	eventsColl := client.Collection(t.Cfg.StreamCollection).Doc(streamID).Collection("events")
+	eventsColl := streamDoc.Collection("events")
+	idempotencyColl := streamDoc.Collection("idempotency")
 
 	var (
 		seq          int64
 		eventID      string
 		ts           string
+		outEventType string
+		outActor     string
 		stateUpdated bool
+		deduplicated bool
 	)
 
-	err := client.RunTransaction(ctx, func(txCtx context.Context, tx *firestoreapi.Transaction) error {
+	err := client.RunTransaction(ctx, func(_ context.Context, tx *firestoreapi.Transaction) error {
+		deduplicated = false
+		stateUpdated = false
+		outEventType = eventType
+		outActor = actor
+
+		// Check idempotency record inside the transaction before mutating state so
+		// retried requests return the original event without incrementing seq.
+		if idempotencyKey != "" {
+			idemSnap, err := tx.Get(idempotencyColl.Doc(idempotencyKey))
+			if err != nil {
+				if status.Code(err) != codes.NotFound {
+					return err
+				}
+			} else if idemSnap.Exists() {
+				data := idemSnap.Data()
+				eventID, _ = data["event_id"].(string)
+				seq = int64Field(data, "seq")
+				ts, _ = data["timestamp"].(string)
+				if prevType, ok := data["event_type"].(string); ok && prevType != "" {
+					outEventType = prevType
+				}
+				if prevActor, ok := data["actor"].(string); ok && prevActor != "" {
+					outActor = prevActor
+				}
+				stateUpdated, _ = data["state_updated"].(bool)
+				deduplicated = true
+				return nil
+			}
+		}
+
 		var lastSeq int64
 		var minRetained string
 
@@ -189,19 +257,12 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			}
 		} else if snap.Exists() {
 			data := snap.Data()
-			switch v := data["last_seq"].(type) {
-			case int64:
-				lastSeq = v
-			case int:
-				lastSeq = int64(v)
-			case float64:
-				lastSeq = int64(v)
-			}
+			lastSeq = int64Field(data, "last_seq")
 			minRetained, _ = data["min_retained_event_id"].(string)
 		}
 
 		seq = lastSeq + 1
-		eventID = fmt.Sprintf("evt_%08d", seq)
+		eventID = FormatEventID(seq)
 		now := time.Now().UTC()
 		ts = now.Format(time.RFC3339Nano)
 		if minRetained == "" {
@@ -216,6 +277,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			"actor":      actor,
 			"payload":    payload,
 			"timestamp":  ts,
+		}
+		if idempotencyKey != "" {
+			eventDoc["idempotency_key"] = idempotencyKey
 		}
 		if err := tx.Set(eventsColl.Doc(eventID), eventDoc); err != nil {
 			return err
@@ -246,6 +310,22 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 			stateUpdated = true
 		}
 
+		if idempotencyKey != "" {
+			idemDoc := map[string]any{
+				"idempotency_key": idempotencyKey,
+				"event_id":        eventID,
+				"seq":             seq,
+				"event_type":      eventType,
+				"actor":           actor,
+				"timestamp":       ts,
+				"state_updated":   stateUpdated,
+				"created_at":      now,
+			}
+			if err := tx.Set(idempotencyColl.Doc(idempotencyKey), idemDoc); err != nil {
+				return err
+			}
+		}
+
 		return nil
 	})
 	if err != nil {
@@ -257,9 +337,10 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
 		"eventId":      eventID,
 		"seq":          seq,
 		"cursor":       eventID,
-		"eventType":    eventType,
-		"actor":        actor,
+		"eventType":    outEventType,
+		"actor":        outActor,
 		"timestamp":    ts,
 		"stateUpdated": stateUpdated,
+		"deduplicated": deduplicated,
 	}, nil
 }

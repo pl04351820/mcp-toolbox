@@ -73,10 +73,6 @@ func ProcessMethod(ctx context.Context, id jsonrpc.RequestId, method string, g g
 		return eventsListHandler(ctx, id, primitiveMgr, g, body, header)
 	case EVENTS_POLL:
 		return eventsPollHandler(ctx, id, primitiveMgr, body, header)
-	case EVENTS_SUBSCRIBE:
-		return eventsSubscribeHandler(ctx, id, primitiveMgr, body, header)
-	case EVENTS_UNSUBSCRIBE:
-		return eventsUnsubscribeHandler(ctx, id, primitiveMgr, body, header)
 	default:
 		err := fmt.Errorf("invalid method %s", method)
 		return jsonrpc.NewError(id, jsonrpc.METHOD_NOT_FOUND, err.Error(), nil), err

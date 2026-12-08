@@ -45,7 +45,6 @@ type PrimitiveManager struct {
 	resourceTemplates map[string]resources.ResourceTemplate
 	groups            map[string]group.Group
 	events            map[string]events.Event
-	subscriptionMgr   *events.SubscriptionManager
 }
 
 func NewPrimitiveManager(
@@ -219,12 +218,11 @@ func (r *PrimitiveManager) GroupsList() []group.Group {
 	return groupsList
 }
 
-// SetEvents attaches initialized SEP-3415 event sources and their subscription manager.
-func (r *PrimitiveManager) SetEvents(eventsMap map[string]events.Event, subMgr *events.SubscriptionManager) {
+// SetEvents attaches initialized SEP-3415 event sources.
+func (r *PrimitiveManager) SetEvents(eventsMap map[string]events.Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.events = eventsMap
-	r.subscriptionMgr = subMgr
 }
 
 // GetEvent returns a registered event source by name.
@@ -247,11 +245,4 @@ func (r *PrimitiveManager) EventsList() []events.Event {
 		return cmp.Compare(a.Name(), b.Name())
 	})
 	return list
-}
-
-// SubscriptionManager returns the webhook subscription manager for this server.
-func (r *PrimitiveManager) SubscriptionManager() *events.SubscriptionManager {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.subscriptionMgr
 }

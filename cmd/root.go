@@ -146,7 +146,15 @@ func handleDynamicReload(ctx context.Context, cfg server.ServerConfig, s *server
 		return err
 	}
 
+	eventsMap, err := server.InitializeEvents(ctx, cfg, sourcesMap)
+	if err != nil {
+		errMsg := fmt.Errorf("unable to initialize reloaded events: %w", err)
+		logger.WarnContext(ctx, errMsg.Error())
+		return err
+	}
+
 	s.PrimitiveMgr.SetPrimitives(sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap)
+	s.PrimitiveMgr.SetEvents(eventsMap)
 
 	return nil
 }

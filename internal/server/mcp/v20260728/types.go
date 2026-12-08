@@ -43,7 +43,6 @@ const (
 	EVENTS_LIST              = "events/list"
 	EVENTS_POLL              = "events/poll"
 	EVENTS_STREAM            = "events/stream"
-	EVENTS_SUBSCRIBE         = "events/subscribe"
 	EVENTS_UNSUBSCRIBE       = "events/unsubscribe"
 
 	NOTIFICATION_EVENTS_OCCURRENCE = "notifications/events/occurrence"
@@ -969,32 +968,7 @@ type StreamEventsRequestParams struct {
 	ChannelMode bool           `json:"channelMode,omitempty"`
 }
 
-// SubscribeEventsRequest registers a durable webhook subscription per SEP-3415.
-type SubscribeEventsRequest struct {
-	jsonrpc.Request
-	Params SubscribeEventsRequestParams `json:"params"`
-}
-
-// SubscribeEventsRequestParams contains parameters for events/subscribe.
-type SubscribeEventsRequestParams struct {
-	RequestParams
-	Name          string         `json:"name"`
-	Arguments     map[string]any `json:"arguments,omitempty"`
-	WebhookURL    string         `json:"webhookUrl"`
-	SigningSecret string         `json:"signingSecret"`
-	TTLMs         int64          `json:"ttlMs,omitempty"`
-	Cursor        string         `json:"cursor,omitempty"`
-}
-
-// SubscribeEventsResult is the server response to events/subscribe.
-type SubscribeEventsResult struct {
-	Result
-	SubscriptionID string `json:"subscriptionId"`
-	RefreshBefore  string `json:"refreshBefore"`
-	Cursor         string `json:"cursor,omitempty"`
-}
-
-// UnsubscribeEventsRequest cancels an active webhook or stdio event subscription.
+// UnsubscribeEventsRequest cancels an active stdio event stream.
 type UnsubscribeEventsRequest struct {
 	jsonrpc.Request
 	Params UnsubscribeEventsRequestParams `json:"params"`

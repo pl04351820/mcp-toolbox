@@ -159,40 +159,54 @@ def wake_jetski(
 
     env = clean_agentapi_env()
     t0 = time.perf_counter()
+    agentapi_bin = shutil.which("agentapi") or ""
+    conv_id = ""
 
     if target_conv_id:
-        cmd = ["agentapi", "send-message", target_conv_id, prompt]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"agentapi send-message failed: {proc.stderr.strip()}")
+        if agentapi_bin:
+            cmd = [agentapi_bin, "send-message", target_conv_id, prompt]
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"agentapi send-message failed: {proc.stderr.strip()}")
+        elif JETSKI_CLI and os.path.exists(JETSKI_CLI):
+            cmd = [JETSKI_CLI, "send-message", "--conversation", target_conv_id, "--prompt", prompt]
+            if env.get("ANTIGRAVITY_LS_ADDRESS"):
+                cmd += ["--address", env["ANTIGRAVITY_LS_ADDRESS"]]
+            if env.get("ANTIGRAVITY_CSRF_TOKEN"):
+                cmd += ["--csrf_token", env["ANTIGRAVITY_CSRF_TOKEN"]]
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"jetski send-message failed: {proc.stderr.strip()}")
+        else:
+            raise RuntimeError("neither agentapi nor jetski CLI found in PATH")
+        conv_id = target_conv_id
         elapsed = (time.perf_counter() - t0) * 1000.0
-        log(f"Woke existing Jetski conversation {target_conv_id} via agentapi ({elapsed:.0f} ms)", "1;36")
-        return target_conv_id
-
-    # Start a fresh Jetski conversation using agentapi (inherits active workspace)
-    # or jetski CLI if agentapi is unavailable.
-    agentapi_bin = subprocess.run(["which", "agentapi"], capture_output=True, text=True).stdout.strip()
-    conv_id = ""
-    title = f"Firestore Event: {event_name} ({event_id or 'live'})"
-    if agentapi_bin:
-        cmd = [agentapi_bin, "new-conversation", f"--model={model}", f"--title={title}", prompt]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"agentapi new-conversation failed: {proc.stderr.strip()}")
-        conv_id = extract_uuid(proc.stdout + "\n" + proc.stderr)
+        log(f"Woke existing Jetski conversation {target_conv_id} ({elapsed:.0f} ms)", "1;36")
     else:
-        cmd = [JETSKI_CLI, "new-conversation", "--prompt", prompt]
-        if env.get("ANTIGRAVITY_LS_ADDRESS"):
-            cmd += ["--address", env["ANTIGRAVITY_LS_ADDRESS"]]
-        if env.get("ANTIGRAVITY_CSRF_TOKEN"):
-            cmd += ["--csrf_token", env["ANTIGRAVITY_CSRF_TOKEN"]]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError(f"jetski new-conversation failed: {proc.stderr.strip()}")
-        conv_id = extract_uuid(proc.stdout + "\n" + proc.stderr)
+        # Start a fresh Jetski conversation using agentapi (inherits active workspace)
+        # or jetski CLI if agentapi is unavailable.
+        title = f"Firestore Event: {event_name} ({event_id or 'live'})"
+        if agentapi_bin:
+            cmd = [agentapi_bin, "new-conversation", f"--model={model}", f"--title={title}", prompt]
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"agentapi new-conversation failed: {proc.stderr.strip()}")
+            conv_id = extract_uuid(proc.stdout + "\n" + proc.stderr)
+        elif JETSKI_CLI and os.path.exists(JETSKI_CLI):
+            cmd = [JETSKI_CLI, "new-conversation", "--prompt", prompt]
+            if env.get("ANTIGRAVITY_LS_ADDRESS"):
+                cmd += ["--address", env["ANTIGRAVITY_LS_ADDRESS"]]
+            if env.get("ANTIGRAVITY_CSRF_TOKEN"):
+                cmd += ["--csrf_token", env["ANTIGRAVITY_CSRF_TOKEN"]]
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"jetski new-conversation failed: {proc.stderr.strip()}")
+            conv_id = extract_uuid(proc.stdout + "\n" + proc.stderr)
+        else:
+            raise RuntimeError("neither agentapi nor jetski CLI found in PATH")
 
-    elapsed = (time.perf_counter() - t0) * 1000.0
-    log(f"Woke Jetski agent -> conversation {conv_id or '<new>'} ({elapsed:.0f} ms)", "1;35")
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        log(f"Woke Jetski agent -> conversation {conv_id or '<new>'} ({elapsed:.0f} ms)", "1;35")
 
     reply_text = ""
     if stream_reply and conv_id:
@@ -285,16 +299,25 @@ def stream_loop(args: argparse.Namespace) -> int:
                 time.sleep(2)
                 continue
 
+            current_sse_event = ""
             while True:
                 raw_line = resp.readline()
                 if not raw_line:
                     log("SSE stream closed by server; reconnecting in 1s...", "33")
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    current_sse_event = ""
+                    continue
                 if line.startswith(": events-stream-open"):
                     log("Firestore Watch active (0 polling). Waiting for push events...", "1;36")
+                elif line.startswith("event: "):
+                    current_sse_event = line[len("event: "):].strip()
                 elif line.startswith("data: "):
                     msg = json.loads(line[len("data: "):])
+                    if current_sse_event == "error" or "error" in msg:
+                        log(f"SSE stream error frame from server: {msg.get('error', msg)}; reconnecting...", "1;31")
+                        break
                     if msg.get("method") != "notifications/events/occurrence":
                         continue
                     occ = msg["params"]
@@ -322,7 +345,12 @@ def stream_loop(args: argparse.Namespace) -> int:
                             conn.close()
                             return 0
                     except Exception as exc:
-                        log(f"ERROR waking Jetski: {exc}", "1;31")
+                        log(
+                            f"ERROR waking Jetski for eventId={occ.get('eventId')}: {exc}; "
+                            f"reconnecting from last persisted cursor to avoid skipping it",
+                            "1;31",
+                        )
+                        break
         except KeyboardInterrupt:
             log("Interrupted; shutting down cleanly.", "33")
             return 0

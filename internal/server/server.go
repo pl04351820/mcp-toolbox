@@ -31,7 +31,6 @@ import (
 	"syscall"
 	"time"
 
-	"cloud.google.com/go/firestore"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
@@ -40,7 +39,6 @@ import (
 	"github.com/googleapis/mcp-toolbox/internal/auth"
 	"github.com/googleapis/mcp-toolbox/internal/embeddingmodels"
 	"github.com/googleapis/mcp-toolbox/internal/events"
-	fsevents "github.com/googleapis/mcp-toolbox/internal/events/firestore"
 	"github.com/googleapis/mcp-toolbox/internal/group"
 	"github.com/googleapis/mcp-toolbox/internal/log"
 	"github.com/googleapis/mcp-toolbox/internal/prompts"
@@ -644,11 +642,11 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 
 	primitiveManager := primitives.NewPrimitiveManager(sourcesMap, authServicesMap, embeddingModelsMap, toolsMap, promptsMap, resourcesMap, resourceTemplatesMap, groupsMap)
 
-	eventsMap, subMgr, err := initializeEvents(ctx, cfg, sourcesMap, l)
+	eventsMap, err := InitializeEvents(ctx, cfg, sourcesMap)
 	if err != nil {
 		return nil, fmt.Errorf("unable to initialize events: %w", err)
 	}
-	primitiveManager.SetEvents(eventsMap, subMgr)
+	primitiveManager.SetEvents(eventsMap)
 
 	limit := cfg.HttpMaxRequestBytes
 	if limit <= 0 {
@@ -782,7 +780,6 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	}
 
 	r.Mount("/mcp", mcpR)
-	r.Post("/events/eventarc", subMgr.HandleEventarcCloudEvent)
 	if cfg.EnableAPI {
 		apiR, err := apiRouter(s)
 		if err != nil {
@@ -934,50 +931,36 @@ func (s *Server) ServeStdio(ctx context.Context, stdin io.Reader, stdout io.Writ
 // connections. It uses http.Server.Shutdown() and has the same functionality.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.DebugContext(ctx, "shutting down the server.")
-	if s.PrimitiveMgr != nil {
-		if subMgr := s.PrimitiveMgr.SubscriptionManager(); subMgr != nil {
-			subMgr.Close()
-		}
-	}
 	return s.srv.Shutdown(ctx)
 }
 
-type firestoreClientProvider interface {
-	FirestoreClient() *firestore.Client
-}
-
-func initializeEvents(ctx context.Context, cfg ServerConfig, sourcesMap map[string]sources.Source, l log.Logger) (map[string]events.Event, *events.SubscriptionManager, error) {
+// InitializeEvents initializes configured SEP-3415 event sources against the
+// current sources map (called at server startup and on dynamic config reload).
+func InitializeEvents(ctx context.Context, cfg ServerConfig, sourcesMap map[string]sources.Source) (map[string]events.Event, error) {
 	eventsMap := make(map[string]events.Event, len(cfg.EventConfigs))
 	for name, ec := range cfg.EventConfigs {
 		srcName := ec.GetSourceName()
 		src, ok := sourcesMap[srcName]
 		if !ok {
-			return nil, nil, fmt.Errorf("unable to retrieve source %q for event %q", srcName, name)
+			return nil, fmt.Errorf("unable to retrieve source %q for event %q", srcName, name)
 		}
 		evt, err := ec.Initialize(ctx, src)
 		if err != nil {
-			return nil, nil, fmt.Errorf("unable to initialize event %q: %w", name, err)
+			return nil, fmt.Errorf("unable to initialize event %q: %w", name, err)
 		}
 		eventsMap[name] = evt
 	}
 	if len(eventsMap) > 0 {
-		eventNames := make([]string, 0, len(eventsMap))
-		for name := range eventsMap {
-			eventNames = append(eventNames, name)
-		}
-		slices.Sort(eventNames)
-		l.InfoContext(ctx, fmt.Sprintf("Initialized %d events: %s", len(eventsMap), strings.Join(eventNames, ", ")))
-	}
-
-	var subStore events.SubscriptionStore
-	for _, src := range sourcesMap {
-		if fsProv, ok := src.(firestoreClientProvider); ok && fsProv.FirestoreClient() != nil {
-			subStore = fsevents.NewSubscriptionStore(fsProv.FirestoreClient(), "_mcp_event_subscriptions")
-			break
+		if l, err := util.LoggerFromContext(ctx); err == nil {
+			eventNames := make([]string, 0, len(eventsMap))
+			for name := range eventsMap {
+				eventNames = append(eventNames, name)
+			}
+			slices.Sort(eventNames)
+			l.InfoContext(ctx, fmt.Sprintf("Initialized %d events: %s", len(eventsMap), strings.Join(eventNames, ", ")))
 		}
 	}
-	subMgr := events.NewSubscriptionManager(subStore, l)
-	return eventsMap, subMgr, nil
+	return eventsMap, nil
 }
 
 func (s *Server) Addr() string {

@@ -406,38 +406,46 @@ func (s *stdioSession) maybeHandleStdioEvents(sessionCtx, msgCtx context.Context
 	if err := json.Unmarshal(body, &base); err != nil {
 		return false, nil
 	}
-	if base.Method == v20260728.EVENTS_UNSUBSCRIBE {
-		var unsubReq v20260728.UnsubscribeEventsRequest
-		if err := json.Unmarshal(body, &unsubReq); err == nil && unsubReq.Params.SubscriptionID != "" {
-			s.streamsMu.Lock()
-			cancel, exists := s.activeStreams[unsubReq.Params.SubscriptionID]
-			if exists {
-				delete(s.activeStreams, unsubReq.Params.SubscriptionID)
-			}
-			s.streamsMu.Unlock()
-			if exists {
-				cancel()
-				return true, jsonrpc.JSONRPCResponse{
-					Jsonrpc: jsonrpc.JSONRPC_VERSION,
-					Id:      base.Id,
-					Result: map[string]any{
-						"resultType":   "complete",
-						"unsubscribed": true,
-					},
-				}
-			}
-		}
+	if base.Method != v20260728.EVENTS_STREAM && base.Method != v20260728.EVENTS_UNSUBSCRIBE {
 		return false, nil
 	}
-	if base.Method != v20260728.EVENTS_STREAM {
+	if base.Jsonrpc != jsonrpc.JSONRPC_VERSION || base.Id == nil {
 		return false, nil
 	}
-	if protocol != "" && protocol != mcputil.VERSION_20260728 {
+	if protocol != mcputil.VERSION_20260728 {
 		return false, nil
 	}
 
 	valCtx := util.WithLogger(msgCtx, s.server.logger)
 	valCtx = util.WithToolboxVersionKey(valCtx, s.server.version)
+
+	if base.Method == v20260728.EVENTS_UNSUBSCRIBE {
+		validatedUnsub, errResp, err := v20260728.ValidateUnsubscribeRequest(valCtx, base.Id, body, nil)
+		if err != nil {
+			return true, errResp
+		}
+		s.streamsMu.Lock()
+		cancel, exists := s.activeStreams[validatedUnsub.SubscriptionID]
+		if exists {
+			delete(s.activeStreams, validatedUnsub.SubscriptionID)
+		}
+		s.streamsMu.Unlock()
+		if exists {
+			cancel()
+		}
+		return true, jsonrpc.JSONRPCResponse{
+			Jsonrpc: jsonrpc.JSONRPC_VERSION,
+			Id:      base.Id,
+			Result: v20260728.UnsubscribeEventsResult{
+				Result: v20260728.Result{
+					ResultType: "complete",
+					Result:     jsonrpc.Result{Meta: validatedUnsub.ResultMeta},
+				},
+				Unsubscribed: exists,
+			},
+		}
+	}
+
 	validated, errResp, err := v20260728.ValidateStreamRequest(valCtx, base.Id, s.server.PrimitiveMgr, body, nil)
 	if err != nil {
 		return true, errResp
@@ -727,7 +735,7 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 	networkProtocolVersion := fmt.Sprintf("%d.%d", r.ProtoMajor, r.ProtoMinor)
 
 	// Handle SEP-3415 events/stream over Streamable HTTP SSE transport.
-	if handleHTTPStreamEvents(ctx, s, w, r, body, protocolVersion) {
+	if handleHTTPStreamEvents(ctx, s, w, r, body, protocolVersion, groupName, networkProtocolVersion) {
 		return
 	}
 
@@ -805,13 +813,46 @@ func httpHandler(s *Server, w http.ResponseWriter, r *http.Request) {
 
 // handleHTTPStreamEvents intercepts SEP-3415 events/stream requests over Streamable HTTP
 // and upgrades the response to text/event-stream pushing JSON-RPC notifications in real time.
-func handleHTTPStreamEvents(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte, protocolVersion string) bool {
+func handleHTTPStreamEvents(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte, protocolVersion string, groupName string, networkProtocolVersion string) bool {
 	var base jsonrpc.BaseMessage
 	if err := json.Unmarshal(body, &base); err != nil || base.Method != v20260728.EVENTS_STREAM {
 		return false
 	}
-	if protocolVersion != "" && protocolVersion != mcputil.VERSION_20260728 {
+	// Let processMcpMessage handle malformed JSON-RPC version, notifications, or non-2026-07-28 protocol versions.
+	if base.Jsonrpc != jsonrpc.JSONRPC_VERSION || base.Id == nil {
 		return false
+	}
+	if protocolVersion != mcputil.VERSION_20260728 {
+		return false
+	}
+
+	operationStart := time.Now()
+	var metricErrorType string
+	defer func() {
+		if s.instrumentation == nil {
+			return
+		}
+		durationAttrs := []attribute.KeyValue{
+			attribute.String("mcp.method.name", base.Method),
+			attribute.String("network.transport", "tcp"),
+			attribute.String("network.protocol.name", "http"),
+			attribute.String("toolset.name", groupName),
+			attribute.String("mcp.protocol.version", protocolVersion),
+		}
+		if networkProtocolVersion != "" {
+			durationAttrs = append(durationAttrs, attribute.String("network.protocol.version", networkProtocolVersion))
+		}
+		if metricErrorType != "" {
+			durationAttrs = append(durationAttrs, attribute.String("error.type", metricErrorType))
+		}
+		s.instrumentation.McpOperationDuration.Record(ctx, time.Since(operationStart).Seconds(), metric.WithAttributes(durationAttrs...))
+	}()
+
+	if _, ok := s.PrimitiveMgr.GetGroup(groupName); !ok {
+		rpcErr := jsonrpc.NewError(base.Id, jsonrpc.INVALID_REQUEST, "toolset does not exist", nil)
+		metricErrorType = rpcErr.Error.String()
+		render.JSON(w, r, rpcErr)
+		return true
 	}
 
 	ctx = util.WithInstrumentation(ctx, s.instrumentation)
@@ -823,8 +864,16 @@ func handleHTTPStreamEvents(ctx context.Context, s *Server, w http.ResponseWrite
 	validated, errResp, err := v20260728.ValidateStreamRequest(ctx, base.Id, s.PrimitiveMgr, body, r.Header)
 	if err != nil {
 		if rpcErr, ok := errResp.(jsonrpc.JSONRPCError); ok {
-			if rpcErr.Error.Code == jsonrpc.HEADER_MISMATCH || strings.Contains(rpcErr.Error.Message, "_meta error") {
+			metricErrorType = rpcErr.Error.String()
+			switch rpcErr.Error.Code {
+			case jsonrpc.INTERNAL_ERROR:
+				render.Status(r, http.StatusInternalServerError)
+			case jsonrpc.HEADER_MISMATCH, jsonrpc.UNSUPPORTED_PROTOCOL_VERSION:
 				render.Status(r, http.StatusBadRequest)
+			case jsonrpc.INVALID_PARAMS:
+				if strings.Contains(rpcErr.Error.Message, "_meta error") {
+					render.Status(r, http.StatusBadRequest)
+				}
 			}
 		}
 		render.JSON(w, r, errResp)
@@ -833,8 +882,10 @@ func handleHTTPStreamEvents(ctx context.Context, s *Server, w http.ResponseWrite
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
+		rpcErr := jsonrpc.NewError(base.Id, jsonrpc.INTERNAL_ERROR, "streaming unsupported by HTTP response writer", nil)
+		metricErrorType = rpcErr.Error.String()
 		render.Status(r, http.StatusInternalServerError)
-		render.JSON(w, r, jsonrpc.NewError(base.Id, jsonrpc.INTERNAL_ERROR, "streaming unsupported by HTTP response writer", nil))
+		render.JSON(w, r, rpcErr)
 		return true
 	}
 
@@ -876,6 +927,7 @@ func handleHTTPStreamEvents(ctx context.Context, s *Server, w http.ResponseWrite
 		return nil
 	})
 	if streamErr != nil && !errors.Is(streamErr, errStreamLimitReached) && ctx.Err() == nil {
+		metricErrorType = streamErr.Error()
 		s.logger.WarnContext(ctx, fmt.Sprintf("http events/stream error for %s: %v", validated.Event.Name(), streamErr))
 		errData, _ := json.Marshal(jsonrpc.NewError(base.Id, jsonrpc.INTERNAL_ERROR, streamErr.Error(), nil))
 		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", errData)

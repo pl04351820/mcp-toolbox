@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
-"""End-to-end live demo for Firestore MCP Events (SEP-3415) on MCP Toolbox.
+"""End-to-end live demo for Phase 1 Firestore MCP Events (SEP-3415) on MCP Toolbox.
 
-Exercises all 6 flows using only Python 3 standard library:
+Exercises all 5 Phase 1 flows using only Python 3 standard library:
   1. Discovery: server/discover + events/list (io.modelcontextprotocol/events)
-  2. Live Push: events/stream over Streamable HTTP SSE via Firestore Watch doorbell
-     + atomic state & event commit via firestore-stream-append
-  3. Offline Catch-Up: events/poll(cursor) replay + retention truncation (truncated: true)
-  4. Sleeping Agent Wakeup: events/subscribe (SSRF challenge + Standard Webhooks HMAC-SHA256)
-     + Firestore subscription persistence + Eventarc CloudEvent ingress + events/unsubscribe
-  5. Live Document Watch: events/stream on firestore-document-event (orders collection)
-  6. Claude Code Channels: stdio transport streaming notifications/claude/channel
+  2. Live Push + Idempotency: events/stream over Streamable HTTP SSE via Firestore
+     Watch doorbell + atomic state & event commit via firestore-stream-append
+  3. Offline Catch-Up: events/poll(cursor) replay + retention truncation (truncated: true,
+     returning only events >= min_retained_event_id)
+  4. Live Document Watch: events/stream on firestore-document-event (orders collection)
+  5. Claude Code Channels: stdio transport streaming notifications/claude/channel
+     + validated events/unsubscribe
+
+Note: Webhook delivery (events/subscribe) and Eventarc fanout are intentionally
+deferred to future work (Eventarc Standard delivers to Cloud Run / GKE / Workflows /
+internal VPC HTTP endpoints rather than arbitrary public HTTPS webhooks).
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import hmac
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import queue
@@ -71,22 +71,13 @@ def mcp_call(base_url: str, method: str, params: dict | None = None, mcp_name: s
             "Mcp-Name": mcp_name,
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=15) as resp:
         raw = resp.read().decode("utf-8")
         data = json.loads(raw)
         if "error" in data:
             raise RuntimeError(f"MCP error for {method}: {data['error']}")
         return data["result"]
-
-
-def verify_standard_webhook_signature(secret: str, msg_id: str, ts: str, body: bytes, header_sig: str) -> bool:
-    if secret.startswith("whsec_"):
-        key = base64.b64decode(secret[len("whsec_"):])
-    else:
-        key = secret.encode("utf-8")
-    signed = f"{msg_id}.{ts}.".encode("utf-8") + body
-    expected = "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode("ascii")
-    return hmac.compare_digest(expected, header_sig)
 
 
 def open_sse_stream(
@@ -161,6 +152,7 @@ def run_flow_1_discovery(base_url: str) -> None:
     listed = mcp_call(base_url, "events/list")
     names = [e["name"] for e in listed["events"]]
     for evt in listed["events"]:
+        assert "webhook" not in evt["deliveryModes"], f"Unexpected webhook mode in Phase 1: {evt}"
         print(
             f"  [OK] event={evt['name']} supportsReplay={evt['supportsReplay']} "
             f"deliveryModes={evt['deliveryModes']}"
@@ -169,7 +161,7 @@ def run_flow_1_discovery(base_url: str) -> None:
 
 
 def run_flow_2_watch_stream(base_url: str, host: str, port: int, stream_id: str) -> str:
-    print("\n=== Flow 2: Live Push (events/stream via Firestore Watch Doorbell) ===")
+    print("\n=== Flow 2: Live Push + Idempotency (events/stream via Firestore Watch Doorbell) ===")
     ready, out_q, t = open_sse_stream(
         host, port, "agent_task_events", arguments={"stream_id": stream_id}, max_events=1
     )
@@ -177,26 +169,39 @@ def run_flow_2_watch_stream(base_url: str, host: str, port: int, stream_id: str)
     # Small settle delay so Firestore Watch snapshot stream is established.
     time.sleep(0.25)
 
+    idem_key = f"plan-{stream_id}"
     t0 = time.perf_counter()
+    append_args = {
+        "stream_id": stream_id,
+        "event_type": "plan.created",
+        "actor": "planner-agent",
+        "payload": {"summary": "Migrate billing worker", "steps": 3},
+        "state_doc_id": stream_id,
+        "state_patch": {"status": "PLANNED", "owner": "planner-agent"},
+        "idempotency_key": idem_key,
+    }
     append_res = mcp_call(
         base_url,
         "tools/call",
-        params={
-            "name": "append_task_event",
-            "arguments": {
-                "stream_id": stream_id,
-                "event_type": "plan.created",
-                "actor": "planner-agent",
-                "payload": {"summary": "Migrate billing worker", "steps": 3},
-                "state_doc_id": stream_id,
-                "state_patch": {"status": "PLANNED", "owner": "planner-agent"},
-            },
-        },
+        params={"name": "append_task_event", "arguments": append_args},
         mcp_name="append_task_event",
     )
     append_out = json.loads(append_res["content"][0]["text"])
     assert append_out["stateUpdated"] is True
+    assert append_out["deduplicated"] is False
     cursor1 = append_out["cursor"]
+
+    # Retry with the same idempotency_key -> must return the original event without incrementing seq.
+    retry_res = mcp_call(
+        base_url,
+        "tools/call",
+        params={"name": "append_task_event", "arguments": append_args},
+        mcp_name="append_task_event",
+    )
+    retry_out = json.loads(retry_res["content"][0]["text"])
+    assert retry_out["deduplicated"] is True
+    assert retry_out["eventId"] == append_out["eventId"] and retry_out["seq"] == append_out["seq"]
+    print(f"  [OK] Idempotency retry deduplicated cleanly (eventId={retry_out['eventId']})")
 
     kind, item = out_q.get(timeout=8)
     assert kind == "event", f"Stream error: {item}"
@@ -284,142 +289,17 @@ def run_flow_3_poll_and_truncation(base_url: str, stream_id: str, cursor1: str) 
         mcp_name="agent_task_events",
     )
     assert stale_poll["truncated"] is True
+    stale_cursors = [e["cursor"] for e in stale_poll["events"]]
+    assert stale_cursors == [emitted[-1]], f"Expected only retained events >= {emitted[-1]}, got {stale_cursors}"
     print(
         f"  [OK] Expired cursor {cursor1} (compaction floor={emitted[-1]}) -> "
-        f"truncated=True signaled cleanly"
+        f"truncated=True and only retained events returned ({stale_cursors})"
     )
     return emitted[-1]
 
 
-def run_flow_4_webhook_and_eventarc(base_url: str, stream_id: str, latest_cursor: str) -> None:
-    print("\n=== Flow 4: Sleeping Agent Webhook (Standard Webhooks HMAC + Eventarc Ingress) ===")
-    secret = "whsec_" + base64.b64encode(b"firestore-mcp-events-demo-secret").decode("ascii")
-    received_q: queue.Queue = queue.Queue()
-    challenge_verified = threading.Event()
-
-    class WebhookHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args) -> None:
-            return
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
-            msg_id = self.headers.get("webhook-id", "")
-            ts = self.headers.get("webhook-timestamp", "")
-            sig = self.headers.get("webhook-signature", "")
-            if not verify_standard_webhook_signature(secret, msg_id, ts, raw, sig):
-                self.send_response(401)
-                self.end_headers()
-                return
-            body = json.loads(raw.decode("utf-8"))
-            if body.get("type") == "challenge":
-                challenge_verified.set()
-                resp_bytes = json.dumps({"challenge": body["challenge"]}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(resp_bytes)
-                return
-            received_q.put((time.perf_counter(), self.headers.get("X-MCP-Subscription-Id", ""), body))
-            self.send_response(200)
-            self.end_headers()
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), WebhookHandler)
-    wh_port = httpd.server_address[1]
-    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    srv_thread.start()
-
-    try:
-        sub = mcp_call(
-            base_url,
-            "events/subscribe",
-            params={
-                "name": "agent_task_events",
-                "arguments": {"stream_id": stream_id},
-                "webhookUrl": f"http://127.0.0.1:{wh_port}/webhook",
-                "signingSecret": secret,
-                "ttlMs": 120000,
-                "cursor": latest_cursor,
-            },
-            mcp_name="agent_task_events",
-        )
-        assert challenge_verified.is_set(), "SSRF challenge was not received/verified"
-        sub_id = sub["subscriptionId"]
-        print(f"  [OK] SSRF challenge + HMAC-SHA256 verified -> subscriptionId={sub_id}")
-
-        # Verify subscription metadata persisted durably in Firestore _mcp_event_subscriptions.
-        sub_doc = mcp_call(
-            base_url,
-            "tools/call",
-            params={"name": "get_documents", "arguments": {"documentPaths": [f"_mcp_event_subscriptions/{sub_id}"]}},
-            mcp_name="get_documents",
-        )
-        sub_doc_out = json.loads(sub_doc["content"][0]["text"])
-        assert sub_doc_out["exists"] is True
-        print(f"  [OK] Subscription persisted in Firestore _mcp_event_subscriptions/{sub_id}")
-
-        time.sleep(0.25)
-        t0 = time.perf_counter()
-        mcp_call(
-            base_url,
-            "tools/call",
-            params={
-                "name": "append_task_event",
-                "arguments": {
-                    "stream_id": stream_id,
-                    "event_type": "approval.granted",
-                    "actor": "human-reviewer",
-                    "payload": {"approved": True, "comment": "LGTM, ship it"},
-                },
-            },
-            mcp_name="append_task_event",
-        )
-        recv_ts, hdr_sub_id, wh_body = received_q.get(timeout=8)
-        assert hdr_sub_id == sub_id
-        assert wh_body["params"]["data"]["event_type"] == "approval.granted"
-        print(
-            f"  [OK] Signed Standard Webhook woke sleeping agent in {(recv_ts - t0) * 1000:.1f} ms "
-            f"(X-MCP-Subscription-Id={hdr_sub_id}, event=approval.granted)"
-        )
-
-        # Also test Eventarc CloudEvent ingress route (/events/eventarc).
-        ce_req = urllib.request.Request(
-            f"{base_url}/events/eventarc",
-            data=json.dumps({
-                "id": "ce-firestore-001",
-                "type": "google.cloud.firestore.document.v1.written",
-                "document": f"agent_streams/{stream_id}",
-                "eventName": "agent_task_events",
-            }).encode("utf-8"),
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "ce-id": "ce-firestore-001",
-                "ce-type": "google.cloud.firestore.document.v1.written",
-                "ce-document": f"agent_streams/{stream_id}",
-            },
-        )
-        with urllib.request.urlopen(ce_req, timeout=10) as resp:
-            ce_res = json.loads(resp.read().decode("utf-8"))
-            assert ce_res["delivered"] >= 1
-        _, _, ce_body = received_q.get(timeout=5)
-        assert ce_body["params"]["data"]["source"] == "eventarc"
-        print("  [OK] Eventarc CloudEvent ingress (/events/eventarc) fanned out signed webhook")
-
-        unsub = mcp_call(
-            base_url,
-            "events/unsubscribe",
-            params={"subscriptionId": sub_id},
-            mcp_name=sub_id,
-        )
-        assert unsub["unsubscribed"] is True
-        print(f"  [OK] events/unsubscribe cleaned up {sub_id}")
-    finally:
-        httpd.shutdown()
-
-
-def run_flow_5_document_watch(base_url: str, host: str, port: int) -> None:
-    print("\n=== Flow 5: Live Document Watch (firestore-document-event on orders) ===")
+def run_flow_4_document_watch(base_url: str, host: str, port: int) -> None:
+    print("\n=== Flow 4: Live Document Watch (firestore-document-event on orders) ===")
     ready, out_q, t = open_sse_stream(host, port, "order_updates", max_events=1)
     assert ready.wait(timeout=5), "order_updates SSE stream did not open"
     time.sleep(0.25)
@@ -454,8 +334,8 @@ def run_flow_5_document_watch(base_url: str, host: str, port: int) -> None:
     )
 
 
-def run_flow_6_stdio_claude_channel(toolbox_bin: str, tools_file: str, stream_id: str) -> None:
-    print("\n=== Flow 6: Claude Code Channels (stdio notifications/claude/channel) ===")
+def run_flow_5_stdio_claude_channel(toolbox_bin: str, tools_file: str, stream_id: str) -> None:
+    print("\n=== Flow 5: Claude Code Channels (stdio notifications/claude/channel) ===")
     proc = subprocess.Popen(
         [toolbox_bin, "--stdio", "--config", tools_file, "--disable-reload", "--disable-version-check"],
         stdin=subprocess.PIPE,
@@ -530,9 +410,9 @@ def run_flow_6_stdio_claude_channel(toolbox_bin: str, tools_file: str, stream_id
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Firestore MCP Events (SEP-3415) Live Demo")
+    parser = argparse.ArgumentParser(description="Firestore MCP Events (SEP-3415) Phase 1 Live Demo")
     parser.add_argument("--url", default="http://127.0.0.1:5055", help="Running MCP Toolbox HTTP URL")
-    parser.add_argument("--toolbox-bin", default="", help="Path to toolbox binary for Flow 6 stdio channel test")
+    parser.add_argument("--toolbox-bin", default="", help="Path to toolbox binary for Flow 5 stdio channel test")
     parser.add_argument(
         "--tools-file",
         default=os.path.join(os.path.dirname(__file__), "tools.yaml"),
@@ -550,14 +430,13 @@ def main() -> int:
 
     run_flow_1_discovery(args.url)
     cursor1 = run_flow_2_watch_stream(args.url, host, port, stream_id)
-    latest_cursor = run_flow_3_poll_and_truncation(args.url, stream_id, cursor1)
-    run_flow_4_webhook_and_eventarc(args.url, stream_id, latest_cursor)
-    run_flow_5_document_watch(args.url, host, port)
+    run_flow_3_poll_and_truncation(args.url, stream_id, cursor1)
+    run_flow_4_document_watch(args.url, host, port)
 
     if args.toolbox_bin:
-        run_flow_6_stdio_claude_channel(args.toolbox_bin, args.tools_file, f"{stream_id}-ch")
+        run_flow_5_stdio_claude_channel(args.toolbox_bin, args.tools_file, f"{stream_id}-ch")
 
-    print("\nALL SEP-3415 FIRESTORE MCP EVENTS DEMO FLOWS PASSED!")
+    print("\nALL PHASE 1 SEP-3415 FIRESTORE MCP EVENTS DEMO FLOWS PASSED!")
     return 0
 
 

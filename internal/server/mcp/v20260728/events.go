@@ -17,6 +17,7 @@ package v20260728
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -37,8 +38,15 @@ type ValidatedStreamRequest struct {
 	ResultMeta  map[string]any
 }
 
+// ValidatedUnsubscribeRequest holds validated parameters for cancelling a stdio stream.
+type ValidatedUnsubscribeRequest struct {
+	SubscriptionID string
+	ResultMeta     map[string]any
+}
+
 // ValidateStreamRequest validates an incoming SEP-3415 events/stream request
-// for either Streamable HTTP SSE or stdio streaming transport.
+// (including protocol metadata, extension negotiation, event lookup, and event
+// parameter validation) before any HTTP SSE header or stdio ack is flushed.
 func ValidateStreamRequest(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (*ValidatedStreamRequest, any, error) {
 	var req StreamEventsRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -53,6 +61,10 @@ func ValidateStreamRequest(ctx context.Context, id jsonrpc.RequestId, primitiveM
 	if err != nil {
 		return nil, validateErr, err
 	}
+	if header == nil && req.Params.Meta.ProtocolVersion != PROTOCOL_VERSION {
+		err := fmt.Errorf("_meta error: unsupported protocol version %q", req.Params.Meta.ProtocolVersion)
+		return nil, jsonrpc.NewError(id, jsonrpc.UNSUPPORTED_PROTOCOL_VERSION, err.Error(), nil), err
+	}
 	extErr, err := validateExtension(id, req.Params.RequestParams, EVENTS_STREAM, EventsExtensionURI)
 	if err != nil {
 		return nil, extErr, err
@@ -61,6 +73,11 @@ func ValidateStreamRequest(ctx context.Context, id jsonrpc.RequestId, primitiveM
 	evt, ok := primitiveMgr.GetEvent(req.Params.Name)
 	if !ok {
 		err := fmt.Errorf("unknown event: %q", req.Params.Name)
+		return nil, jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+	}
+
+	parsedArgs, err := evt.ValidateArgs(req.Params.Arguments)
+	if err != nil {
 		return nil, jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
 	}
 
@@ -78,11 +95,48 @@ func ValidateStreamRequest(ctx context.Context, id jsonrpc.RequestId, primitiveM
 
 	return &ValidatedStreamRequest{
 		Event:       evt,
-		Arguments:   req.Params.Arguments,
+		Arguments:   parsedArgs,
 		Cursor:      req.Params.Cursor,
 		MaxEvents:   req.Params.MaxEvents,
 		ChannelMode: channelMode,
 		ResultMeta:  meta,
+	}, nil, nil
+}
+
+// ValidateUnsubscribeRequest validates a stdio events/unsubscribe request.
+func ValidateUnsubscribeRequest(ctx context.Context, id jsonrpc.RequestId, body []byte, header http.Header) (*ValidatedUnsubscribeRequest, any, error) {
+	var req UnsubscribeEventsRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		err = fmt.Errorf("invalid mcp events/unsubscribe request: %w", err)
+		return nil, jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
+	}
+	validateHeaderErr, err := validateHeader(id, header, EVENTS_UNSUBSCRIBE, req.Params.SubscriptionID)
+	if err != nil {
+		return nil, validateHeaderErr, err
+	}
+	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
+	if err != nil {
+		return nil, validateErr, err
+	}
+	if header == nil && req.Params.Meta.ProtocolVersion != PROTOCOL_VERSION {
+		err := fmt.Errorf("_meta error: unsupported protocol version %q", req.Params.Meta.ProtocolVersion)
+		return nil, jsonrpc.NewError(id, jsonrpc.UNSUPPORTED_PROTOCOL_VERSION, err.Error(), nil), err
+	}
+	extErr, err := validateExtension(id, req.Params.RequestParams, EVENTS_UNSUBSCRIBE, EventsExtensionURI)
+	if err != nil {
+		return nil, extErr, err
+	}
+	if req.Params.SubscriptionID == "" {
+		err := fmt.Errorf("missing required parameter 'subscriptionId'")
+		return nil, jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+	}
+	meta, err := getResultMetadata(ctx, nil)
+	if err != nil {
+		return nil, jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
+	}
+	return &ValidatedUnsubscribeRequest{
+		SubscriptionID: req.Params.SubscriptionID,
+		ResultMeta:     meta,
 	}, nil, nil
 }
 
@@ -180,9 +234,17 @@ func eventsPollHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *
 		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
 	}
 
-	pollRes, err := evt.Poll(ctx, req.Params.Arguments, req.Params.Cursor, req.Params.Limit)
+	parsedArgs, err := evt.ValidateArgs(req.Params.Arguments)
 	if err != nil {
 		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+	}
+
+	pollRes, err := evt.Poll(ctx, parsedArgs, req.Params.Cursor, req.Params.Limit)
+	if err != nil {
+		if errors.Is(err, events.ErrInvalidArgs) {
+			return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
+		}
+		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
 	}
 
 	occurrences := make([]EventOccurrence, 0, len(pollRes.Events))
@@ -212,125 +274,6 @@ func eventsPollHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *
 			Events:     occurrences,
 			NextCursor: pollRes.NextCursor,
 			Truncated:  pollRes.Truncated,
-		},
-	}, nil
-}
-
-// eventsSubscribeHandler serves SEP-3415 events/subscribe with Standard Webhooks verification.
-func eventsSubscribeHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
-	logger, err := util.LoggerFromContext(ctx)
-	if err != nil {
-		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
-	}
-	logger.DebugContext(ctx, "handling events/subscribe request")
-
-	var req SubscribeEventsRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		err = fmt.Errorf("invalid mcp events/subscribe request: %w", err)
-		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
-	}
-	validateHeaderErr, err := validateHeader(id, header, EVENTS_SUBSCRIBE, req.Params.Name)
-	if err != nil {
-		return validateHeaderErr, err
-	}
-	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
-	if err != nil {
-		return validateErr, err
-	}
-	extErr, err := validateExtension(id, req.Params.RequestParams, EVENTS_SUBSCRIBE, EventsExtensionURI)
-	if err != nil {
-		return extErr, err
-	}
-
-	evt, ok := primitiveMgr.GetEvent(req.Params.Name)
-	if !ok {
-		err := fmt.Errorf("unknown event: %q", req.Params.Name)
-		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
-	}
-
-	subMgr := primitiveMgr.SubscriptionManager()
-	if subMgr == nil {
-		err := fmt.Errorf("event subscription manager is not initialized")
-		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
-	}
-
-	subRes, err := subMgr.Subscribe(ctx, evt, events.SubscribeRequest{
-		EventName:     req.Params.Name,
-		Arguments:     req.Params.Arguments,
-		WebhookURL:    req.Params.WebhookURL,
-		SigningSecret: req.Params.SigningSecret,
-		TTLMs:         req.Params.TTLMs,
-		Cursor:        req.Params.Cursor,
-	})
-	if err != nil {
-		return jsonrpc.NewError(id, jsonrpc.INVALID_PARAMS, err.Error(), nil), err
-	}
-
-	meta, err := getResultMetadata(ctx, nil)
-	if err != nil {
-		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
-	}
-
-	return jsonrpc.JSONRPCResponse{
-		Jsonrpc: jsonrpc.JSONRPC_VERSION,
-		Id:      id,
-		Result: SubscribeEventsResult{
-			Result: Result{
-				ResultType: resultTypeComplete,
-				Result:     jsonrpc.Result{Meta: meta},
-			},
-			SubscriptionID: subRes.SubscriptionID,
-			RefreshBefore:  subRes.RefreshBefore,
-			Cursor:         subRes.Cursor,
-		},
-	}, nil
-}
-
-// eventsUnsubscribeHandler serves SEP-3415 events/unsubscribe.
-func eventsUnsubscribeHandler(ctx context.Context, id jsonrpc.RequestId, primitiveMgr *primitives.PrimitiveManager, body []byte, header http.Header) (any, error) {
-	logger, err := util.LoggerFromContext(ctx)
-	if err != nil {
-		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
-	}
-	logger.DebugContext(ctx, "handling events/unsubscribe request")
-
-	var req UnsubscribeEventsRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		err = fmt.Errorf("invalid mcp events/unsubscribe request: %w", err)
-		return jsonrpc.NewError(id, jsonrpc.INVALID_REQUEST, err.Error(), nil), err
-	}
-	validateHeaderErr, err := validateHeader(id, header, EVENTS_UNSUBSCRIBE, req.Params.SubscriptionID)
-	if err != nil {
-		return validateHeaderErr, err
-	}
-	validateErr, err := validateMetadata(id, req.Params.RequestParams, header == nil)
-	if err != nil {
-		return validateErr, err
-	}
-	extErr, err := validateExtension(id, req.Params.RequestParams, EVENTS_UNSUBSCRIBE, EventsExtensionURI)
-	if err != nil {
-		return extErr, err
-	}
-
-	unsubscribed := false
-	if subMgr := primitiveMgr.SubscriptionManager(); subMgr != nil {
-		unsubscribed = subMgr.Unsubscribe(ctx, req.Params.SubscriptionID)
-	}
-
-	meta, err := getResultMetadata(ctx, nil)
-	if err != nil {
-		return jsonrpc.NewError(id, jsonrpc.INTERNAL_ERROR, err.Error(), nil), err
-	}
-
-	return jsonrpc.JSONRPCResponse{
-		Jsonrpc: jsonrpc.JSONRPC_VERSION,
-		Id:      id,
-		Result: UnsubscribeEventsResult{
-			Result: Result{
-				ResultType: resultTypeComplete,
-				Result:     jsonrpc.Result{Meta: meta},
-			},
-			Unsubscribed: unsubscribed,
 		},
 	}, nil
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Starts MCP Toolbox against the active Firestore Emulator (launched by
-# `firebase emulators:exec`) and runs the full 6-flow SEP-3415 demo.
+# `firebase emulators:exec`) and runs the 5-flow Phase 1 SEP-3415 demo.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,13 +28,13 @@ cleanup() {
 trap cleanup EXIT
 
 for _ in $(seq 1 50); do
-  if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+  if curl --noproxy 127.0.0.1,localhost -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
     break
   fi
   sleep 0.1
 done
 
-if ! curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+if ! curl --noproxy 127.0.0.1,localhost -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
   echo "MCP Toolbox failed to start; log:" >&2
   cat /tmp/mcp-toolbox-events-demo.log >&2
   exit 1

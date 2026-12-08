@@ -17,6 +17,7 @@ package firestore
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,9 +36,14 @@ const (
 	StreamEventType   = "firestore-stream-event"
 	DocumentEventType = "firestore-document-event"
 
-	defaultPollLimit      = 100
-	defaultRetentionHours = 168
+	defaultPollLimit          = 100
+	defaultRetentionHours     = 168
+	watchInitialBackoff       = 200 * time.Millisecond
+	watchMaxBackoff           = 5 * time.Second
+	maxWatchReconnectAttempts = 5
 )
+
+var pathPlaceholderRE = regexp.MustCompile(`\{([^{}]+)\}`)
 
 func init() {
 	if !events.Register(StreamEventType, newStreamEventConfig) {
@@ -137,7 +143,7 @@ func (e *StreamEvent) Manifest() events.Manifest {
 		Name:           e.cfg.Name,
 		Description:    e.cfg.Description,
 		InputSchema:    events.BuildInputSchema(e.params),
-		DeliveryModes:  []string{events.DeliveryModeStream, events.DeliveryModePoll, events.DeliveryModeWebhook, events.DeliveryModeChannel},
+		DeliveryModes:  []string{events.DeliveryModeStream, events.DeliveryModePoll, events.DeliveryModeChannel},
 		SupportsReplay: true,
 		Annotations: map[string]any{
 			"firestore.streamCollection":   e.cfg.StreamCollection,
@@ -154,22 +160,55 @@ func validateDocSegment(seg string) error {
 	return nil
 }
 
+func parseEventArgs(ps parameters.Parameters, args map[string]any) (map[string]any, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
+	if len(ps) == 0 {
+		return args, nil
+	}
+	parsed, err := parameters.ParseParams(ps, args, nil)
+	if err != nil {
+		return nil, events.InvalidArgsError("%v", err)
+	}
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		out[k] = v
+	}
+	for k, v := range parsed.AsMap() {
+		out[k] = v
+	}
+	return out, nil
+}
+
 func resolveStreamID(args map[string]any) (string, error) {
 	if args == nil {
-		return "", fmt.Errorf("missing required argument 'stream_id'")
+		return "", events.InvalidArgsError("missing required argument 'stream_id'")
 	}
 	raw, ok := args["stream_id"]
 	if !ok {
-		return "", fmt.Errorf("missing required argument 'stream_id'")
+		return "", events.InvalidArgsError("missing required argument 'stream_id'")
 	}
 	streamID, ok := raw.(string)
 	if !ok || streamID == "" {
-		return "", fmt.Errorf("argument 'stream_id' must be a non-empty string")
+		return "", events.InvalidArgsError("argument 'stream_id' must be a non-empty string")
 	}
 	if err := validateDocSegment(streamID); err != nil {
-		return "", err
+		return "", events.InvalidArgsError("%v", err)
 	}
 	return streamID, nil
+}
+
+// ValidateArgs parses configured parameter defaults/types and validates stream_id.
+func (e *StreamEvent) ValidateArgs(args map[string]any) (map[string]any, error) {
+	parsed, err := parseEventArgs(e.params, args)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := resolveStreamID(parsed); err != nil {
+		return nil, err
+	}
+	return parsed, nil
 }
 
 func (e *StreamEvent) doorbellRef(streamID string) *firestoreapi.DocumentRef {
@@ -180,10 +219,27 @@ func (e *StreamEvent) eventsCollection(streamID string) *firestoreapi.Collection
 	return e.client.Collection(e.cfg.StreamCollection).Doc(streamID).Collection("events")
 }
 
+// resolvePollLowerBound computes whether cursor predates minRetained and returns
+// the inclusive (>=) or exclusive (>) event_id query bound to apply.
+func resolvePollLowerBound(cursor, minRetained string) (bound string, inclusive bool, truncated bool) {
+	if cursor != "" && minRetained != "" && cursor < minRetained {
+		return minRetained, true, true
+	}
+	if cursor != "" {
+		return cursor, false, false
+	}
+	return "", false, false
+}
+
 // Poll returns ordered events strictly after cursor. If cursor predates the stream's
-// min_retained_event_id floor, Truncated is set to true and retained events are returned.
+// min_retained_event_id floor, Truncated is set to true and polling resumes from
+// min_retained_event_id (inclusive) so pre-retention events are never replayed.
 func (e *StreamEvent) Poll(ctx context.Context, args map[string]any, cursor string, limit int) (events.PollResult, error) {
-	streamID, err := resolveStreamID(args)
+	parsedArgs, err := e.ValidateArgs(args)
+	if err != nil {
+		return events.PollResult{}, err
+	}
+	streamID, err := resolveStreamID(parsedArgs)
 	if err != nil {
 		return events.PollResult{}, err
 	}
@@ -191,21 +247,24 @@ func (e *StreamEvent) Poll(ctx context.Context, args map[string]any, cursor stri
 		limit = defaultPollLimit
 	}
 
-	truncated := false
+	var minRetained string
 	doorbellSnap, err := e.doorbellRef(streamID).Get(ctx)
 	if err != nil {
 		if status.Code(err) != codes.NotFound {
 			return events.PollResult{}, fmt.Errorf("failed to read stream doorbell %q: %w", streamID, err)
 		}
-	} else if doorbellSnap.Exists() && cursor != "" {
-		if minRetained, ok := doorbellSnap.Data()["min_retained_event_id"].(string); ok && minRetained != "" && cursor < minRetained {
-			truncated = true
-		}
+	} else if doorbellSnap.Exists() {
+		minRetained, _ = doorbellSnap.Data()["min_retained_event_id"].(string)
 	}
 
+	bound, inclusive, truncated := resolvePollLowerBound(cursor, minRetained)
 	q := e.eventsCollection(streamID).OrderBy("event_id", firestoreapi.Asc)
-	if cursor != "" && !truncated {
-		q = q.Where("event_id", ">", cursor)
+	if bound != "" {
+		if inclusive {
+			q = q.Where("event_id", ">=", bound)
+		} else {
+			q = q.Where("event_id", ">", bound)
+		}
 	}
 	q = q.Limit(limit)
 
@@ -216,6 +275,9 @@ func (e *StreamEvent) Poll(ctx context.Context, args map[string]any, cursor stri
 
 	occurrences := make([]events.Occurrence, 0, len(docs))
 	nextCursor := cursor
+	if truncated && len(docs) == 0 && minRetained != "" {
+		nextCursor = minRetained
+	}
 	for _, doc := range docs {
 		occ := docToStreamOccurrence(e.cfg.Name, streamID, doc)
 		occurrences = append(occurrences, occ)
@@ -229,10 +291,36 @@ func (e *StreamEvent) Poll(ctx context.Context, args map[string]any, cursor stri
 	}, nil
 }
 
+// isTransientWatchError reports whether a Firestore Watch stream error is worth
+// retrying by re-establishing the Snapshots listener.
+func isTransientWatchError(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Aborted, codes.ResourceExhausted:
+		return true
+	default:
+		return false
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 // Stream catches up from cursor (when provided), then attaches a real Firestore Watch
 // listener on the doorbell document and reads only new delta events on each wakeup.
 func (e *StreamEvent) Stream(ctx context.Context, args map[string]any, cursor string, emit func(events.Occurrence) error) error {
-	streamID, err := resolveStreamID(args)
+	parsedArgs, err := e.ValidateArgs(args)
+	if err != nil {
+		return err
+	}
+	streamID, err := resolveStreamID(parsedArgs)
 	if err != nil {
 		return err
 	}
@@ -240,9 +328,9 @@ func (e *StreamEvent) Stream(ctx context.Context, args map[string]any, cursor st
 	lastCursor := cursor
 
 	if lastCursor != "" {
-		// Replay all events strictly after the client's resume cursor first.
+		// Replay all retained events strictly after the client's resume cursor first.
 		for {
-			res, err := e.Poll(ctx, args, lastCursor, defaultPollLimit)
+			res, err := e.Poll(ctx, parsedArgs, lastCursor, defaultPollLimit)
 			if err != nil {
 				return err
 			}
@@ -252,55 +340,91 @@ func (e *StreamEvent) Stream(ctx context.Context, args map[string]any, cursor st
 				}
 				lastCursor = occ.Cursor
 			}
-			if len(res.Events) < defaultPollLimit {
+			if len(res.Events) == 0 || len(res.Events) < defaultPollLimit {
+				if res.NextCursor > lastCursor {
+					lastCursor = res.NextCursor
+				}
 				break
 			}
 		}
 	} else {
 		// No cursor supplied: start tailing from the current doorbell head so existing
 		// historical events are not replayed unexpectedly.
-		if snap, err := e.doorbellRef(streamID).Get(ctx); err == nil && snap.Exists() {
+		snap, err := e.doorbellRef(streamID).Get(ctx)
+		if err != nil {
+			if status.Code(err) != codes.NotFound {
+				return fmt.Errorf("failed to read stream doorbell %q: %w", streamID, err)
+			}
+		} else if snap.Exists() {
 			if headID, ok := snap.Data()["last_event_id"].(string); ok {
 				lastCursor = headID
 			}
 		}
 	}
 
-	// Open real Firestore Watch on the doorbell document. Even if multiple writes coalesce
-	// into a single Watch snapshot, we perform a monotonic delta read on events > lastCursor.
-	snapIter := e.doorbellRef(streamID).Snapshots(ctx)
-	defer snapIter.Stop()
-
+	// Open real Firestore Watch on the doorbell document with bounded reconnect on
+	// transient gRPC errors. Even if multiple writes coalesce into one Watch snapshot,
+	// we perform a monotonic delta read on events > lastCursor.
+	backoff := watchInitialBackoff
+	failures := 0
 	for {
-		snap, err := snapIter.Next()
-		if err != nil {
-			if ctx.Err() != nil || err == iterator.Done || status.Code(err) == codes.Canceled {
-				return nil
-			}
-			return fmt.Errorf("firestore watch on doorbell %q failed: %w", streamID, err)
-		}
-		if !snap.Exists() {
-			continue
-		}
-		headID, _ := snap.Data()["last_event_id"].(string)
-		if headID == "" || (lastCursor != "" && headID <= lastCursor) {
-			continue
-		}
-
-		for {
-			res, err := e.Poll(ctx, args, lastCursor, defaultPollLimit)
-			if err != nil {
-				return err
-			}
-			for _, occ := range res.Events {
-				if err := emit(occ); err != nil {
+		snapIter := e.doorbellRef(streamID).Snapshots(ctx)
+		streamErr := func() error {
+			defer snapIter.Stop()
+			for {
+				snap, err := snapIter.Next()
+				if err != nil {
+					if ctx.Err() != nil || err == iterator.Done || status.Code(err) == codes.Canceled {
+						return nil
+					}
 					return err
 				}
-				lastCursor = occ.Cursor
+				failures = 0
+				backoff = watchInitialBackoff
+				if !snap.Exists() {
+					continue
+				}
+				headID, _ := snap.Data()["last_event_id"].(string)
+				if headID == "" || (lastCursor != "" && headID <= lastCursor) {
+					continue
+				}
+
+				for {
+					res, err := e.Poll(ctx, parsedArgs, lastCursor, defaultPollLimit)
+					if err != nil {
+						return err
+					}
+					for _, occ := range res.Events {
+						if err := emit(occ); err != nil {
+							return err
+						}
+						lastCursor = occ.Cursor
+					}
+					if len(res.Events) == 0 || len(res.Events) < defaultPollLimit || lastCursor >= headID {
+						if res.NextCursor > lastCursor {
+							lastCursor = res.NextCursor
+						}
+						break
+					}
+				}
 			}
-			if len(res.Events) < defaultPollLimit || lastCursor >= headID {
-				break
-			}
+		}()
+		if streamErr == nil {
+			return nil
+		}
+		if !isTransientWatchError(streamErr) {
+			return fmt.Errorf("firestore watch on doorbell %q failed: %w", streamID, streamErr)
+		}
+		failures++
+		if failures > maxWatchReconnectAttempts {
+			return fmt.Errorf("firestore watch on doorbell %q failed after %d retries: %w", streamID, maxWatchReconnectAttempts, streamErr)
+		}
+		if err := sleepWithContext(ctx, backoff); err != nil {
+			return nil
+		}
+		backoff *= 2
+		if backoff > watchMaxBackoff {
+			backoff = watchMaxBackoff
 		}
 	}
 }
@@ -370,6 +494,9 @@ func (c DocumentEventConfig) Initialize(_ context.Context, s sources.Source) (ev
 	if c.CollectionPath == "" && c.DocumentPath == "" {
 		return nil, fmt.Errorf("either collectionPath or documentPath is required for event %q", c.Name)
 	}
+	if c.CollectionPath != "" && c.DocumentPath != "" {
+		return nil, fmt.Errorf("collectionPath and documentPath are mutually exclusive for event %q", c.Name)
+	}
 	return &DocumentEvent{
 		cfg:    c,
 		client: fsSource.FirestoreClient(),
@@ -401,37 +528,74 @@ func (e *DocumentEvent) Manifest() events.Manifest {
 		Name:           e.cfg.Name,
 		Description:    e.cfg.Description,
 		InputSchema:    events.BuildInputSchema(e.cfg.Parameters),
-		DeliveryModes:  []string{events.DeliveryModeStream, events.DeliveryModePoll, events.DeliveryModeWebhook, events.DeliveryModeChannel},
+		DeliveryModes:  []string{events.DeliveryModeStream, events.DeliveryModePoll, events.DeliveryModeChannel},
 		SupportsReplay: false,
 		Annotations:    ann,
 	}
 }
 
+// substitutePath expands {placeholder} tokens in a single pass so substituted
+// values are never re-scanned and unused arguments in args are ignored.
 func substitutePath(template string, args map[string]any) (string, error) {
-	out := template
-	for k, v := range args {
-		s := fmt.Sprintf("%v", v)
-		if err := validateDocSegment(s); err != nil {
-			return "", fmt.Errorf("invalid path argument %q: %w", k, err)
+	var b strings.Builder
+	last := 0
+	matches := pathPlaceholderRE.FindAllStringSubmatchIndex(template, -1)
+	for _, m := range matches {
+		literal := template[last:m[0]]
+		if strings.ContainsAny(literal, "{}") {
+			return "", events.InvalidArgsError("malformed placeholder in Firestore path %q", template)
 		}
-		out = strings.ReplaceAll(out, "{"+k+"}", s)
+		b.WriteString(literal)
+		key := template[m[2]:m[3]]
+		raw, ok := args[key]
+		if !ok || raw == nil {
+			return "", events.InvalidArgsError("missing required path argument %q for template %q", key, template)
+		}
+		val := fmt.Sprintf("%v", raw)
+		if err := validateDocSegment(val); err != nil {
+			return "", events.InvalidArgsError("invalid path argument %q: %v", key, err)
+		}
+		b.WriteString(val)
+		last = m[1]
 	}
-	if strings.Contains(out, "{") || strings.Contains(out, "}") {
-		return "", fmt.Errorf("unresolved template placeholder in Firestore path %q", out)
+	tail := template[last:]
+	if strings.ContainsAny(tail, "{}") {
+		return "", events.InvalidArgsError("malformed placeholder in Firestore path %q", template)
 	}
-	return out, nil
+	b.WriteString(tail)
+	return b.String(), nil
+}
+
+// ValidateArgs parses configured parameter defaults/types and resolves path placeholders.
+func (e *DocumentEvent) ValidateArgs(args map[string]any) (map[string]any, error) {
+	parsed, err := parseEventArgs(e.cfg.Parameters, args)
+	if err != nil {
+		return nil, err
+	}
+	tmpl := e.cfg.CollectionPath
+	if e.cfg.DocumentPath != "" {
+		tmpl = e.cfg.DocumentPath
+	}
+	if _, err := substitutePath(tmpl, parsed); err != nil {
+		return nil, err
+	}
+	return parsed, nil
 }
 
 // Poll returns current document snapshots. Because raw documents do not preserve an
 // immutable history log, supplying a non-empty cursor signals truncated=true.
 func (e *DocumentEvent) Poll(ctx context.Context, args map[string]any, cursor string, limit int) (events.PollResult, error) {
+	parsedArgs, err := e.ValidateArgs(args)
+	if err != nil {
+		return events.PollResult{}, err
+	}
 	if limit <= 0 {
 		limit = defaultPollLimit
 	}
 	truncated := cursor != ""
 
 	if e.cfg.DocumentPath != "" {
-		docPath, err := substitutePath(e.cfg.DocumentPath, args)
+		docPath, err := substitutePath(e.cfg.DocumentPath, parsedArgs)
 		if err != nil {
 			return events.PollResult{}, err
 		}
@@ -450,7 +614,7 @@ func (e *DocumentEvent) Poll(ctx context.Context, args map[string]any, cursor st
 		}, nil
 	}
 
-	collPath, err := substitutePath(e.cfg.CollectionPath, args)
+	collPath, err := substitutePath(e.cfg.CollectionPath, parsedArgs)
 	if err != nil {
 		return events.PollResult{}, err
 	}
@@ -472,72 +636,135 @@ func (e *DocumentEvent) Poll(ctx context.Context, args map[string]any, cursor st
 	}, nil
 }
 
-// Stream opens a live Firestore Watch stream on the configured collection or document.
+// Stream opens a live Firestore Watch stream on the configured collection or document,
+// reconnecting with bounded backoff on transient Watch disconnects.
 func (e *DocumentEvent) Stream(ctx context.Context, args map[string]any, _ string, emit func(events.Occurrence) error) error {
-	if e.cfg.DocumentPath != "" {
-		docPath, err := substitutePath(e.cfg.DocumentPath, args)
-		if err != nil {
-			return err
-		}
-		snapIter := e.client.Doc(docPath).Snapshots(ctx)
-		defer snapIter.Stop()
-		first := true
-		for {
-			snap, err := snapIter.Next()
-			if err != nil {
-				if ctx.Err() != nil || err == iterator.Done || status.Code(err) == codes.Canceled {
-					return nil
-				}
-				return fmt.Errorf("firestore watch on document %q failed: %w", docPath, err)
-			}
-			if first {
-				first = false
-				continue
-			}
-			changeType := "modified"
-			if !snap.Exists() {
-				changeType = "removed"
-			}
-			if err := emit(docSnapshotToOccurrence(e.cfg.Name, changeType, snap)); err != nil {
-				return err
-			}
-		}
-	}
-
-	collPath, err := substitutePath(e.cfg.CollectionPath, args)
+	parsedArgs, err := e.ValidateArgs(args)
 	if err != nil {
 		return err
 	}
-	snapIter := e.client.Collection(collPath).Snapshots(ctx)
-	defer snapIter.Stop()
-	first := true
-	for {
-		qSnap, err := snapIter.Next()
+	if e.cfg.DocumentPath != "" {
+		docPath, err := substitutePath(e.cfg.DocumentPath, parsedArgs)
 		if err != nil {
-			if ctx.Err() != nil || err == iterator.Done || status.Code(err) == codes.Canceled {
-				return nil
-			}
-			return fmt.Errorf("firestore watch on collection %q failed: %w", collPath, err)
+			return err
 		}
-		if first {
-			first = false
-			continue
+		return e.streamDocument(ctx, docPath, emit)
+	}
+
+	collPath, err := substitutePath(e.cfg.CollectionPath, parsedArgs)
+	if err != nil {
+		return err
+	}
+	return e.streamCollection(ctx, collPath, emit)
+}
+
+func (e *DocumentEvent) streamDocument(ctx context.Context, docPath string, emit func(events.Occurrence) error) error {
+	backoff := watchInitialBackoff
+	failures := 0
+	for {
+		snapIter := e.client.Doc(docPath).Snapshots(ctx)
+		streamErr := func() error {
+			defer snapIter.Stop()
+			first := true
+			for {
+				snap, err := snapIter.Next()
+				if err != nil {
+					if ctx.Err() != nil || err == iterator.Done || status.Code(err) == codes.Canceled {
+						return nil
+					}
+					return err
+				}
+				failures = 0
+				backoff = watchInitialBackoff
+				if first {
+					first = false
+					continue
+				}
+				changeType := "modified"
+				if !snap.Exists() {
+					changeType = "removed"
+				}
+				if err := emit(docSnapshotToOccurrence(e.cfg.Name, changeType, snap)); err != nil {
+					return err
+				}
+			}
+		}()
+		if streamErr == nil {
+			return nil
 		}
-		for _, ch := range qSnap.Changes {
-			var changeType string
-			switch ch.Kind {
-			case firestoreapi.DocumentAdded:
-				changeType = "added"
-			case firestoreapi.DocumentModified:
-				changeType = "modified"
-			case firestoreapi.DocumentRemoved:
-				changeType = "removed"
-			default:
-				changeType = "changed"
+		if !isTransientWatchError(streamErr) {
+			return fmt.Errorf("firestore watch on document %q failed: %w", docPath, streamErr)
+		}
+		failures++
+		if failures > maxWatchReconnectAttempts {
+			return fmt.Errorf("firestore watch on document %q failed after %d retries: %w", docPath, maxWatchReconnectAttempts, streamErr)
+		}
+		if err := sleepWithContext(ctx, backoff); err != nil {
+			return nil
+		}
+		backoff *= 2
+		if backoff > watchMaxBackoff {
+			backoff = watchMaxBackoff
+		}
+	}
+}
+
+func (e *DocumentEvent) streamCollection(ctx context.Context, collPath string, emit func(events.Occurrence) error) error {
+	backoff := watchInitialBackoff
+	failures := 0
+	for {
+		snapIter := e.client.Collection(collPath).Snapshots(ctx)
+		streamErr := func() error {
+			defer snapIter.Stop()
+			first := true
+			for {
+				qSnap, err := snapIter.Next()
+				if err != nil {
+					if ctx.Err() != nil || err == iterator.Done || status.Code(err) == codes.Canceled {
+						return nil
+					}
+					return err
+				}
+				failures = 0
+				backoff = watchInitialBackoff
+				if first {
+					first = false
+					continue
+				}
+				for _, ch := range qSnap.Changes {
+					var changeType string
+					switch ch.Kind {
+					case firestoreapi.DocumentAdded:
+						changeType = "added"
+					case firestoreapi.DocumentModified:
+						changeType = "modified"
+					case firestoreapi.DocumentRemoved:
+						changeType = "removed"
+					default:
+						changeType = "changed"
+					}
+					if err := emit(docSnapshotToOccurrence(e.cfg.Name, changeType, ch.Doc)); err != nil {
+						return err
+					}
+				}
 			}
-			if err := emit(docSnapshotToOccurrence(e.cfg.Name, changeType, ch.Doc)); err != nil {
-				return err
-			}
+		}()
+		if streamErr == nil {
+			return nil
+		}
+		if !isTransientWatchError(streamErr) {
+			return fmt.Errorf("firestore watch on collection %q failed: %w", collPath, streamErr)
+		}
+		failures++
+		if failures > maxWatchReconnectAttempts {
+			return fmt.Errorf("firestore watch on collection %q failed after %d retries: %w", collPath, maxWatchReconnectAttempts, streamErr)
+		}
+		if err := sleepWithContext(ctx, backoff); err != nil {
+			return nil
+		}
+		backoff *= 2
+		if backoff > watchMaxBackoff {
+			backoff = watchMaxBackoff
 		}
 	}
 }
@@ -565,47 +792,4 @@ func docSnapshotToOccurrence(eventName, changeType string, snap *firestoreapi.Do
 			"document":     docData,
 		},
 	}
-}
-
-// SubscriptionStore persists MCP webhook subscriptions in a Firestore collection.
-type SubscriptionStore struct {
-	client     *firestoreapi.Client
-	collection string
-}
-
-var _ events.SubscriptionStore = (*SubscriptionStore)(nil)
-
-// NewSubscriptionStore creates a Firestore-backed subscription metadata store.
-func NewSubscriptionStore(client *firestoreapi.Client, collection string) *SubscriptionStore {
-	if collection == "" {
-		collection = "_mcp_event_subscriptions"
-	}
-	return &SubscriptionStore{client: client, collection: collection}
-}
-
-func (s *SubscriptionStore) SaveSubscription(ctx context.Context, rec events.SubscriptionRecord) error {
-	_, err := s.client.Collection(s.collection).Doc(rec.SubscriptionID).Set(ctx, map[string]any{
-		"subscription_id": rec.SubscriptionID,
-		"event_name":      rec.EventName,
-		"arguments":       rec.Arguments,
-		"webhook_url":     rec.WebhookURL,
-		"cursor":          rec.Cursor,
-		"refresh_before":  rec.RefreshBefore,
-		"expires_at":      rec.ExpiresAt,
-		"created_at":      rec.CreatedAt,
-	})
-	return err
-}
-
-func (s *SubscriptionStore) UpdateCursor(ctx context.Context, subscriptionID, cursor string) error {
-	_, err := s.client.Collection(s.collection).Doc(subscriptionID).Set(ctx, map[string]any{
-		"cursor":     cursor,
-		"updated_at": time.Now().UTC(),
-	}, firestoreapi.MergeAll)
-	return err
-}
-
-func (s *SubscriptionStore) DeleteSubscription(ctx context.Context, subscriptionID string) error {
-	_, err := s.client.Collection(s.collection).Doc(subscriptionID).Delete(ctx)
-	return err
 }
